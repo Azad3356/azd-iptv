@@ -34,7 +34,7 @@ Android TV: APK'yı USB bellekle ya da "Send files to TV" gibi bir uygulamayla a
 Apple, IPA'nın yalnızca macOS'ta derlenmesine izin verir. `.github/workflows/build.yml` bunu GitHub'ın Mac makinesinde yapar:
 
 1. Bu klasörü bir GitHub deposuna yükle.
-2. **Actions → Uygulamayi derle → Run workflow**.
+2. **Actions → Uygulamayi derle → Run workflow** (varsayılan: yalnızca iOS).
 3. Bitince alttaki **Artifacts** bölümünden `AZD-IPTV-iOS` dosyasını indir, içinden `.ipa` çıkar.
 4. Windows'ta **Sideloadly** ya da **AltStore** ile kendi Apple hesabınla imzalayıp yükle.
 
