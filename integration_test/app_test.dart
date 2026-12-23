@@ -1,6 +1,7 @@
 // Sahte sunucuya karsi uctan uca test (Linux penceresinde gercek libmpv ile oynatir).
 //   AZD_MOCK=http://127.0.0.1:9100 AZD_SHOTS=/klasor flutter test integration_test -d linux
 import 'dart:io';
+import 'dart:math' show max;
 import 'package:azd_iptv/core/app_state.dart';
 import 'package:azd_iptv/main.dart';
 import 'package:azd_iptv/ui/common.dart';
@@ -11,6 +12,7 @@ import 'package:azd_iptv/ui/library.dart';
 import 'package:azd_iptv/ui/tools.dart';
 import 'package:azd_iptv/core/library.dart';
 import 'package:azd_iptv/core/models.dart';
+import 'package:azd_iptv/core/native.dart';
 import 'package:azd_iptv/core/vpn.dart';
 import '../tool/fake_cast.dart';
 // ignore: depend_on_referenced_packages
@@ -104,6 +106,19 @@ void main() {
     await nav(t, 'Filmler'); await tap(t, find.text('Şampiyon')); await tap(t, find.text('Oynat')); await playing(t, 'film'); await pl(t).p.seek(const Duration(seconds: 40)); await wait(t, () => pl(t).p.state.position > const Duration(seconds: 41), 'sarma');
     await life(out); await Future.delayed(const Duration(seconds: 2)); expect(pl(t).p.state.playing, isFalse); expect(a.historyOf('movie:501')!.pos, greaterThan(40)); final at = pl(t).p.state.position;
     await life(into); await t.pump(const Duration(seconds: 1)); expect(pl(t).p.state.position, at); await pl(t).p.play(); await wait(t, () => pl(t).p.state.position > at + const Duration(seconds: 1), 'devam'); await back(t);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  // iPhone tarafi taklit edilir: tek baglantili abonelikte Apple oynaticisi (kucuk pencere) acikken baska sey acilir.
+  scenario('pencere: baska kanal acilinca iPhone kucuk penceresi kapanir, tek baglanti kalir', (t) async {
+    final calls = <String>[]; Native.fake = (m, _) { calls.add(m); return m == 'applePlay' ? true : null; }; addTearDown(() => Native.fake = null);
+    final a = await ready(t, user: 'tek'); int most() => RegExp(r'ACIK (\d+)').allMatches(File(Platform.environment['AZD_LOG']!).readAsStringSync()).map((m) => int.parse(m[1]!)).fold(0, max);
+    LiveChannel ch(String n) => a.live.firstWhere((c) => c.name == n); var closed = 0; a.apple.onClosed = (_, _) => closed++;
+    await a.apple.open(ch: ch('TRT 1 HD')); expect(a.apple.on, isTrue); expect(calls, contains('applePlay')); expect(a.relay.active(a.hubKey(ch('TRT 1 HD'))), isNotNull);
+    await nav(t, 'Canlı TV'); await tap(t, find.text('Kanal D HD')); await playing(t, 'pencere acikken baska kanal');
+    expect(calls, contains('appleStop')); expect(a.apple.on, isFalse); expect(closed, 0, reason: 'eski ekran yeniden oynatmamali'); expect(a.relay.active(a.hubKey(ch('TRT 1 HD'))), isNull); expect(pl(t).tries, 0); expect(most(), 1, reason: 'ayni anda tek baglanti'); await back(t); await t.pump(const Duration(seconds: 2)); // uygulamada da pencere, oynatici baglantiyi birakinca acilir (letGo)
+    // Ikinci pencere birincinin yerini alir; kapaninca baglanti birakilir.
+    await a.apple.open(ch: ch('TRT 1 HD')); await a.apple.open(ch: ch('Kanal D HD')); expect(a.relay.active(a.hubKey(ch('TRT 1 HD'))), isNull); expect(a.apple.on, isTrue); expect(most(), 1);
+    Native.onApple!({'olay': 'kapandi', 'konum': 5.0, 'sure': 0}); expect(a.apple.on, isFalse); expect(a.relay.active(a.hubKey(ch('Kanal D HD'))), isNull);
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   scenario('dizi: sezonlar, sirali bolumler, bitince sonraki bolum', (t) async {

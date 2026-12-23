@@ -46,7 +46,7 @@ Future<bool> openExternal(BuildContext c, {LiveChannel? ch, VodItem? v}) async {
     final l = [for (final p in iosPlayers) if (await Native.canOpen(p.$2)) p]; if (!c.mounted) return false;
     if (l.isEmpty) { final go = await showDialog<bool>(context: c, builder: (d) => AlertDialog(title: const Text('Harici oynatıcı yok'), content: const Text('VLC, Infuse, nPlayer ya da Outplayer yüklü olmalı. VLC ücretsizdir.'), actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('Kapat')), FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('App Store\'da VLC'))])); if (go == true) await Native.open('itms-apps://apps.apple.com/app/id650377962'); return false; }
     final p = l.length == 1 ? l.first : await showModalBottomSheet<(String, String, String Function(String))>(context: c, backgroundColor: kCard, builder: (d) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [for (final x in l) ListTile(leading: const Icon(Icons.open_in_new), title: Text(x.$1), onTap: () => Navigator.pop(d, x))])));
-    return p != null && await Native.open(p.$3(url));
+    if (p == null) return false; await app.apple.stop(); return Native.open(p.$3(url));
   }
   final ok = s != null ? await Native.androidExternalFile(app.library.file(s).path, title) : await Native.androidExternal(url, title, app.headers(ch), v == null ? 0 : resumeAt(app, v) * 1000);
   if (!ok && c.mounted) say(c, Platform.isAndroid ? 'Uygun oynatıcı bulunamadı. VLC ya da MX Player kur.' : 'Harici oynatıcı bu cihazda desteklenmiyor.');

@@ -9,6 +9,8 @@ Future<void> main(List<String> a) async {
     final p = q.uri.path, r = q.response; void json(Object o) { r.headers.contentType = ContentType.json; r.write(jsonEncode(o)); r.close(); }
     try {
       if (p == '/acik') return json(open);
+      // Benzeticide baska uygulamayi one alir / bizimkini geri getirir.
+      if (p == '/arkaplan' || p == '/one') { final k = await Process.run('xcrun', ['simctl', 'launch', 'booted', p == '/one' ? 'com.azd.iptv' : 'com.apple.Preferences']); return json('${k.exitCode} ${k.stderr}'); }
       if (p == '/player_api.php') {
         return json(switch (q.uri.queryParameters['action']) {
           null => {'user_info': {'username': 'azad', 'auth': 1, 'status': 'Active', 'max_connections': '1', 'active_cons': 0, 'exp_date': '${DateTime.now().add(const Duration(days: 40)).millisecondsSinceEpoch ~/ 1000}'}, 'server_info': {'timezone': 'UTC'}},

@@ -31,6 +31,7 @@ final class AzdNative: NSObject, AVPlayerViewControllerDelegate {
       UIApplication.shared.open(u, options: [:]) { r($0) }
     case "share": share(c.arguments as? String); r(nil)
     case "applePlay": r(play(c.arguments as? [String: Any] ?? [:]))
+    case "appleStop": finish(nil); r(nil)
     case "keepAlive": keepAlive(c.arguments as? String); r(nil)
     case "AzdVpnStart":
       let conf = c.arguments as? String ?? ""

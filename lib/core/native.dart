@@ -9,7 +9,9 @@ class Native {
   static void Function(Map)? onApple; // {olay: pip|kapandi|hata, konum, sure}
   static bool pipOk = false;
 
-  static Future<T?> _call<T>(String m, [Object? a]) async { if (!Platform.isAndroid && !Platform.isIOS) return null; try { return await _c.invokeMethod<T>(m, a); } on MissingPluginException { return null; } on PlatformException { return null; } }
+  /// Yalniz denemeler icin: telefon tarafinin yerine gecer.
+  static Object? Function(String, Object?)? fake;
+  static Future<T?> _call<T>(String m, [Object? a]) async { if (fake != null) return fake!(m, a) as T?; if (!Platform.isAndroid && !Platform.isIOS) return null; try { return await _c.invokeMethod<T>(m, a); } on MissingPluginException { return null; } on PlatformException { return null; } }
   static Future<void> init() async {
     _c.setMethodCallHandler((c) async { switch (c.method) { case 'pip': pip.value = c.arguments == true; case 'pipToggle': onPipToggle?.call(); case 'apple': onApple?.call(c.arguments as Map); } });
     if (Platform.isAndroid) pipOk = await _call<bool>('pipSupported') ?? false;
@@ -33,6 +35,8 @@ class Native {
 
   // --- iOS sistem oynaticisi (AirPlay ve kucuk pencere)
   static Future<bool> applePlay({required String url, required String title, String sub = '', double start = 0, bool live = false, Map<String, String> headers = const {}}) async => await _call<bool>('applePlay', {'url': url, 'title': title, 'sub': sub, 'start': start, 'live': live, 'headers': headers}) ?? false;
+
+  static Future<void> appleStop() => _call<void>('appleStop');
 
   static Future<String?> vpn(String m, [String? a]) => _call<String>(m, a);
 }

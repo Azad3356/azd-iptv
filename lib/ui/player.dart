@@ -123,6 +123,7 @@ class PlayerScreenState extends State<PlayerScreen> {
     _retryT?.cancel(); _block = false;
     if (!keepTries) { tries = 0; _alt = false; }
     setState(() { started = false; failed = false; note = tries == 0 ? 'Açılıyor…' : 'Yeniden bağlanıyor… ($tries)'; });
+    if (app.apple.on) { await app.apple.stop(); if (g != _gen || !mounted) return; }
     _lastMove = DateTime.now(); _lastPos = Duration.zero;
     String url; Duration? start; Map<String, String> h;
     if (live) {
@@ -407,7 +408,7 @@ class _MultiState extends State<MultiScreen> {
   final _p = List<(LiveChannel, Player, VideoController)?>.filled(4, null);
   int n = 4, sel = 0;
   late final _life = AppLifecycleListener(onHide: () { for (final e in _p) { e?.$2.stop(); } }, onShow: () { for (final e in _p) { if (e != null) _open(e.$2, e.$1); } });
-  Future<void> _open(Player p, LiveChannel c) async { final h = app.relay.active(app.hubKey(c)); try { await (h != null ? openMedia(app, p, app.relay.hubUrl(h)) : openMedia(app, p, app.source!.liveUrl(c, hls: app.hls), headers: app.headers(c))); } on VpnBlocked { if (mounted) say(context, 'Bu yayın türü VPN üzerinden açılamıyor.'); } }
+  Future<void> _open(Player p, LiveChannel c) async { await app.apple.stop(); final h = app.relay.active(app.hubKey(c)); try { await (h != null ? openMedia(app, p, app.relay.hubUrl(h)) : openMedia(app, p, app.source!.liveUrl(c, hls: app.hls), headers: app.headers(c))); } on VpnBlocked { if (mounted) say(context, 'Bu yayın türü VPN üzerinden açılamıyor.'); } }
   @override void initState() { super.initState(); _life; WakelockPlus.enable().catchError((_) {}); SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]); }
   @override void dispose() { _life.dispose(); for (final e in _p) { e?.$2.dispose(); } WakelockPlus.disable().catchError((_) {}); SystemChrome.setPreferredOrientations(const []); super.dispose(); }
   void _select(int i) { setState(() => sel = i); for (var k = 0; k < 4; k++) { _p[k]?.$2.setVolume(k == i ? 100 : 0); } }

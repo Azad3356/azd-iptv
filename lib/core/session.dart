@@ -47,6 +47,7 @@ class CastSession extends ChangeNotifier {
   Future<void> play({List<LiveChannel>? channels, List<VodItem>? items, int index = 0, int? start}) async {
     final g = ++_gen; _save(); this.channels = channels; this.items = items; this.index = index; error = null; loading = true; notifyListeners(); final old = _hub; _hub = null;
     try {
+      await app.apple.stop(); if (g != _gen) return;
       final d = app.cast.device; if (d == null || app.cast.state != CastState.connected) throw const CastException('Chromecast bağlantısı yok.');
       final host = d.host == '127.0.0.1' ? d.host : await Relay.lanIp(); if (host == null) throw const CastException('Telefon Wi-Fi ağında görünmüyor. Televizyonla aynı ağa bağlan.');
       if (old != null && (channels == null || app.hubKey(channels[index]) != old.key)) old.release();
@@ -72,7 +73,10 @@ class CastSession extends ChangeNotifier {
 class AppleSession {
   final AppState app; AppleSession(this.app) { Native.onApple = _event; }
   LiveHub? _hub; HistoryItem? _h; bool on = false; void Function()? onPip; void Function(int pos, String? error)? onClosed;
+  /// Baska bir sey oynatilacaksa kucuk pencereyi kapatir: iki ses birden cikmasin, tek baglantili abonelikte yenisi reddedilmesin.
+  Future<void> stop() async { if (!on) return; onClosed = null; onPip = null; _h = null; final h = _hub; _end(); await Native.appleStop(); if (h != null) await Future.delayed(const Duration(milliseconds: 300)); }
   Future<void> open({LiveChannel? ch, VodItem? v, int start = 0}) async {
+    final p = onPip, c = onClosed; await stop(); onPip = p; onClosed = c;
     if (v != null && !appleExt(v.ext) && v.ext.isNotEmpty) throw CastException('${v.ext.toUpperCase()} dosyaları Apple oynatıcısında açılmıyor. AirPlay için Denetim Merkezi\'ndeki Ekran Yansıtma\'yı kullanabilirsin.');
     // AirPlay alicisi adresi kendisi acar: 127.0.0.1 ona ulasmaz, telefonun ag adresi gerekir.
     final host = await Relay.lanIp() ?? '127.0.0.1'; final (url, _, live) = await outsideUrl(app, ch: ch, v: v, host: host); app.relay.lan = Uri.parse(url).host == host; if (ch != null) _hub = app.relay.active(app.hubKey(ch)); _h = v?.history;
