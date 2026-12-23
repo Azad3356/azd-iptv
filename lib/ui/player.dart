@@ -185,7 +185,7 @@ class PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _tick() {
-    if (!mounted || _bg) return;
+    if (!mounted) return; if (_bg) { health.skip(); return; }
     final pos = p.state.position, now = DateTime.now();
     unawaited(_sample());
     if (pos != _lastPos) { _lastPos = pos; _lastMove = _realMove = now; if (!started && pos > const Duration(milliseconds: 300) ) _ok(); }
@@ -197,7 +197,7 @@ class PlayerScreenState extends State<PlayerScreen> {
 
   /// Oynaticinin kendi olcumlerini okur: arabellek, atlanan kare, cozucu. Takilmanin nedenine gore onlem alir.
   Future<void> _sample() async {
-    final n = p.platform; if (n is! NativePlayer || !started || _sampling || _pip || !p.state.playing) return;
+    final n = p.platform; if (n is! NativePlayer || _sampling) return; if (!started || _pip || !p.state.playing) { health.skip(); return; }
     _sampling = true; final g = _gen;
     try {
       final m = await Meter.read(p, const ['paused-for-cache', 'cache-speed', 'demuxer-cache-duration', 'container-fps', 'frame-drop-count', 'decoder-frame-drop-count', 'hwdec-current', 'video-format', 'video-bitrate', 'video-params/hw-pixelformat']); if (m.isEmpty) return;
@@ -207,14 +207,15 @@ class PlayerScreenState extends State<PlayerScreen> {
       final before = health.stalls; verdict = health.add(sec: _clock.elapsed.inSeconds, starving: starving, drops: drops, fps: fps);
       // Yavas da olsa veri geliyorsa baglantiyi sifirlama: birikmis veri bosa gider, takilma uzar.
       if (starving && speed > 16000 && DateTime.now().difference(_realMove).inSeconds < 45) _lastMove = DateTime.now();
-      if (health.stalls > before) { _wait = (_wait * 2).clamp(_firstWait, live ? app.bufferSecs.clamp(4, 10) : 15); await n.setProperty('cache-pause-wait', '$_wait'); if (health.stalls >= 3 && !_slowSaid && mounted) { _slowSaid = true; _say('Yayın sunucudan yavaş geliyor'); } }
+      if (health.stalls > before) { _wait = (_wait * 2).clamp(_firstWait, live ? app.bufferSecs.clamp(4, 10) : 15); await n.setProperty('cache-pause-wait', '$_wait'); if (health.stalls >= 3 && verdict == Stall.net && !_slowSaid && mounted) { _slowSaid = true; _say('Yayın sunucudan yavaş geliyor'); } }
       if (info) {
         final w = p.state.width ?? 0, h = p.state.height ?? 0, br = d('video-bitrate'), pix = s('video-params/hw-pixelformat'); String f(double x, [int k = 1]) => x.toStringAsFixed(k).replaceAll('.', ',');
-        if (mounted) setState(() => infoLines = ['${codec.toUpperCase()} $w×$h · ${f(fps, 0)} kare/sn${br > 0 ? ' · ${f(br / 1e6)} Mbit/sn' : ''}', 'Çözücü: ${dec.isEmpty || dec == 'no' ? 'yazılım' : dec}${pix.isEmpty ? '' : ' $pix'}${app.canView ? ' · yol: ${viewNames[view]}' : ''}', 'Arabellek: ${f(cache)} sn · geliş ${f(speed * 8 / 1e6)} Mbit/sn', 'Atlanan kare: %${(health.loss * 100).round()} (toplam ${health.dropped}) · bekleme: ${health.stalls} kez',
-          switch (verdict) { Stall.none => 'Sonuç: akıcı', Stall.net => 'Sonuç: veri geç geliyor (internet ya da sunucu)', Stall.render => 'Sonuç: cihaz görüntüyü yetiştiremiyor' }]);
+        if (mounted) setState(() => infoLines = ['${codec.toUpperCase()} $w×$h · ${f(fps, 0)} kare/sn${br > 0 ? ' · ${f(br / 1e6)} Mbit/sn' : ''}', 'Çözücü: ${dec.isEmpty || dec == 'no' ? 'yazılım' : dec}${pix.isEmpty ? '' : ' $pix'}${app.canView ? ' · yol: ${viewNames[view]}' : ''}', 'Arabellek: ${f(cache)} sn · geliş ${f(speed * 8 / 1e6)} Mbit/sn', 'Atlanan kare: %${(health.recent * 100).round()} (toplam ${health.dropped}) · bekleme: ${health.stalls} kez',
+          switch (verdict) { Stall.none => 'Sonuç: akıcı', Stall.net => 'Sonuç: veri geç geliyor (internet ya da sunucu)', Stall.render => 'Sonuç: cihaz görüntüyü yetiştiremiyor', Stall.both => 'Sonuç: cihaz zorlanıyor, veri de gecikiyor' }]);
       }
       if (!app.canView || _bg) return;
-      if (app.view == 0 && verdict == Stall.render && !app.viewSettled) { app.viewLoss[view] = health.loss; final v = nextView(app.viewLoss); if (v != view) { await app.set(autoView: v); await _setView(v); if (mounted) _say('Görüntü yolu: ${viewNames[v]}'); } else { await app.set(autoView: v); } }
+      final lost = health.loss > health.recent ? health.loss : health.recent;
+      if (app.view == 0 && (verdict == Stall.render || verdict == Stall.both && lost > Health.limit) && !app.viewSettled) { app.viewLoss[view] = lost; final v = nextView(app.viewLoss); if (v != view) { await app.set(autoView: v); await _setView(v); if (mounted) _say('Görüntü yolu: ${viewNames[v]}'); } else { await app.set(autoView: v); } }
     } catch (_) { /* oynatici kapanmis olabilir */ } finally { _sampling = false; }
   }
   /// Goruntu yolunu degistirir: oynatici yeni ayarla yeniden kurulur, kaldigi yerden surer.
