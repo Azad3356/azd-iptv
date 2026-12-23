@@ -3,11 +3,12 @@ import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import 'common.dart';
+import 'launch.dart';
 import 'player.dart';
 
 const kAll = '__all', kFav = '__fav', kRecent = '__recent';
 
-void openLive(BuildContext c, List<LiveChannel> l, int i) => Navigator.push(c, MaterialPageRoute(builder: (_) => PlayerScreen.live(l, i)));
+void openLive(BuildContext c, List<LiveChannel> l, int i) => playLive(c, l, i);
 
 /// Kategori listesi (sayilariyla). Kilitli olana dokununca PIN sorulur.
 class CategoryList extends StatelessWidget {
@@ -132,7 +133,7 @@ class _SchState extends State<Schedule> {
       }))]); }
   void _arch(Programme p) { final app = AppScope.read(context), u = app.source!.catchupUrl(widget.ch, app.epgShift == 0 ? p : Programme(title: p.title, start: p.start.subtract(Duration(hours: app.epgShift)), end: p.end.subtract(Duration(hours: app.epgShift)), rawStart: p.rawStart));
     if (u == null) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Bu kanalın arşiv biçimi desteklenmiyor.'))); return; }
-    Navigator.push(context, MaterialPageRoute(builder: (_) => PlayerScreen.vod([VodItem(title: p.title, sub: '${widget.ch.name} · ${dayName(p.start)} ${hm(p.start)}', url: u)]))); }
+    playVod(context, [VodItem(title: p.title, sub: '${widget.ch.name} · ${dayName(p.start)} ${hm(p.start)}', url: u, image: widget.ch.logo)]); }
   void _info(Programme p) => showDialog(context: context, builder: (d) => AlertDialog(title: Text(p.title), content: SingleChildScrollView(child: Text('${dayName(p.start)}  ${hm(p.start)} – ${hm(p.end)}\n\n${p.desc.isEmpty ? 'Açıklama yok.' : p.desc}')), actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('Kapat'))]));
 }
 

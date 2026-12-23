@@ -2,10 +2,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/app_state.dart';
+import '../core/cast.dart';
 import '../core/models.dart';
+import '../core/native.dart';
+import '../core/session.dart' show isIOS;
+import 'cast.dart';
 import 'common.dart';
+import 'library.dart';
 import 'live.dart';
 import 'login.dart';
+import 'tools.dart';
 import 'vod.dart';
 
 class Root extends StatelessWidget {
@@ -30,10 +36,11 @@ class ShellState extends State<Shell> {
   Widget build(BuildContext context) { final wide = isWide(context), pages = [HomeTab(go), const LiveScreen(), const VodScreen(Kind.movie), const VodScreen(Kind.series), const SettingsTab()];
     // Acilmamis sekme kurulmaz: buyuk listelerde acilis hizli kalir.
     final body = IndexedStack(index: tab, children: [for (var i = 0; i < pages.length; i++) seen.contains(i) ? TickerMode(enabled: i == tab, child: ExcludeFocus(excluding: i != tab, child: pages[i])) : const SizedBox()]);
-    final bar = AppBar(title: tab == 0 ? const Brand(size: 23) : Text(_t[tab].$1), actions: [IconButton(tooltip: 'Ara', onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SearchScreen())), icon: const Icon(Icons.search_rounded)), const SizedBox(width: 6)]);
+    final bar = AppBar(title: tab == 0 ? const Brand(size: 23) : Text(_t[tab].$1), actions: [ListenableBuilder(listenable: AppScope.read(context).cast, builder: (context, _) { final app = AppScope.read(context), on = app.cast.state == CastState.connected; return IconButton(tooltip: 'Televizyona yansıt', onPressed: () async { if (app.casting.active) { Navigator.push(context, MaterialPageRoute(builder: (_) => const CastScreen())); } else if (on) { await app.cast.disconnect(); } else if (await pickCast(context) == true && context.mounted) { ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('${app.cast.device?.name} bağlandı. Açtığın kanal ve filmler televizyonda oynar.'))); } }, icon: Icon(on ? Icons.cast_connected_rounded : Icons.cast_rounded, color: on ? kAccent : null)); }),
+      IconButton(tooltip: 'İndirilenler ve kayıtlar', onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LibraryScreen())), icon: const Icon(Icons.download_for_offline_outlined)), IconButton(tooltip: 'Ara', onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SearchScreen())), icon: const Icon(Icons.search_rounded)), const SizedBox(width: 6)]);
     return PopScope(canPop: tab == 0, onPopInvokedWithResult: (d, _) { if (!d) go(0); }, child: wide
-        ? Scaffold(body: SafeArea(child: Row(children: [NavigationRail(selectedIndex: tab, onDestinationSelected: go, labelType: NavigationRailLabelType.all, destinations: [for (final (n, a, b) in _t) NavigationRailDestination(icon: Icon(a), selectedIcon: Icon(b, color: kAccent), label: Text(n))]), Expanded(child: Column(children: [bar, Expanded(child: body)]))])))
-        : Scaffold(appBar: bar, body: body, bottomNavigationBar: NavigationBar(selectedIndex: tab, onDestinationSelected: go, destinations: [for (final (n, a, b) in _t) NavigationDestination(icon: Icon(a), selectedIcon: Icon(b, color: kAccent), label: n)]))); }
+        ? Scaffold(body: SafeArea(child: Row(children: [NavigationRail(selectedIndex: tab, onDestinationSelected: go, labelType: NavigationRailLabelType.all, destinations: [for (final (n, a, b) in _t) NavigationRailDestination(icon: Icon(a), selectedIcon: Icon(b, color: kAccent), label: Text(n))]), Expanded(child: Column(children: [bar, Expanded(child: body), const NowBar()]))])))
+        : Scaffold(appBar: bar, body: body, bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [const NowBar(), NavigationBar(selectedIndex: tab, onDestinationSelected: go, destinations: [for (final (n, a, b) in _t) NavigationDestination(icon: Icon(a), selectedIcon: Icon(b, color: kAccent), label: n)])]))); }
 }
 
 class HomeTab extends StatelessWidget {
@@ -90,7 +97,13 @@ class SettingsTab extends StatelessWidget {
       ListTile(leading: const Icon(Icons.account_circle_outlined), title: Text(app.profile!.name), subtitle: Text([if (a?.username.isNotEmpty ?? false) a!.username, if (a?.expires != null) 'Bitiş: ${fullDate(a!.expires!)}', if ((a?.maxConnections ?? 0) > 0) 'Bağlantı: ${a!.activeConnections}/${a.maxConnections}'].join(' · '), style: const TextStyle(color: kMuted))),
       ListTile(leading: const Icon(Icons.refresh), title: const Text('Listeyi yenile'), subtitle: Text(app.loading ? app.step : 'Kanal, film ve dizileri sunucudan yeniden al', style: const TextStyle(color: kMuted)), onTap: app.loading ? null : () => app.open(app.profile!, refresh: true)),
       ListTile(leading: const Icon(Icons.switch_account_outlined), title: const Text('Liste değiştir ya da ekle'), onTap: app.close),
+      head('Araçlar'),
+      ListTile(leading: const Icon(Icons.download_for_offline_outlined), title: const Text('İndirilenler ve kayıtlar'), onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LibraryScreen()))),
+      ListenableBuilder(listenable: app.vpn, builder: (context, _) => ListTile(leading: Icon(app.vpn.enabled ? Icons.verified_user_rounded : Icons.shield_outlined, color: app.vpn.enabled ? kAccent : null), title: const Text('VPN'), subtitle: Text(app.vpn.enabled ? 'Açık · ${app.vpn.current?.name ?? ''}' : 'Kapalı', style: const TextStyle(color: kMuted)), onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const VpnScreen())))),
+      ListTile(leading: const Icon(Icons.speed_rounded), title: const Text('Hız testi'), subtitle: const Text('İnternetin ve yayın sunucunun hızı', style: TextStyle(color: kMuted)), onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SpeedScreen()))),
       head('Oynatma'),
+      SwitchListTile(title: const Text('Harici oynatıcı kullan'), subtitle: Text(isIOS ? 'Yayınlar VLC, Infuse, nPlayer ya da Outplayer\'da açılır' : 'Yayınlar VLC, MX Player gibi bir uygulamada açılır', style: const TextStyle(color: kMuted)), value: app.external, onChanged: (v) => app.set(external: v)),
+      if (Native.pipOk) SwitchListTile(title: const Text('Çıkınca küçük pencere'), subtitle: const Text('İzlerken ana ekrana dönünce yayın köşede sürer', style: TextStyle(color: kMuted)), value: app.autoPip, onChanged: (v) => app.set(autoPip: v)),
       choice('Canlı yayın biçimi', 'Kanal açılmazsa diğer biçim kendiliğinden denenir', app.hls, const {false: 'MPEG-TS', true: 'HLS (m3u8)'}, (v) => app.set(hls: v)),
       choice('Tampon', 'Yavaş bağlantıda artır; kanal açılışı biraz gecikir', app.bufferSecs, const {3: '3 sn', 10: '10 sn', 20: '20 sn', 40: '40 sn'}, (v) => app.set(buffer: v)),
       SwitchListTile(title: const Text('Donanım hızlandırma'), subtitle: const Text('Görüntü bozuksa kapat', style: TextStyle(color: kMuted)), value: app.hwdec, onChanged: (v) => app.set(hwdec: v)),
@@ -103,7 +116,7 @@ class SettingsTab extends StatelessWidget {
       else ...[ListTile(leading: Icon(app.unlocked ? Icons.lock_open : Icons.lock), title: Text(app.unlocked ? 'Şimdi kilitle' : 'Kilidi aç'), subtitle: Text('${app.locked.length} kategori kilitli', style: const TextStyle(color: kMuted)), onTap: () => app.unlocked ? app.relock() : askPin(context)),
         ListTile(leading: const Icon(Icons.lock_reset), title: const Text('PIN\'i kaldır'), onTap: () async { if (!app.unlocked && !await askPin(context)) return; await app.setPin(''); })],
       head('Gizlilik'), ListTile(leading: const Icon(Icons.delete_sweep_outlined), title: const Text('İzleme geçmişini temizle'), onTap: () { app.clearHistory(); m.showSnackBar(const SnackBar(content: Text('İzleme geçmişi temizlendi.'))); }),
-      const Padding(padding: EdgeInsets.fromLTRB(16, 20, 16, 0), child: Text('AZD IPTV 1.0.0 · Yalnızca oynatıcıdır, içinde kanal ya da liste yoktur.\nVideo motoru: libmpv (LGPL).', style: TextStyle(color: kMuted, fontSize: 12.5, height: 1.5))),
+      const Padding(padding: EdgeInsets.fromLTRB(16, 20, 16, 0), child: Text('AZD IPTV 1.1.0 · Yalnızca oynatıcıdır, içinde kanal ya da liste yoktur.\nVideo motoru: libmpv (LGPL). VPN: wireguard-go (MIT).', style: TextStyle(color: kMuted, fontSize: 12.5, height: 1.5))),
     ]); }
   Future<String?> _newPin(BuildContext context) { final c = TextEditingController(); return showDialog<String>(context: context, builder: (d) => StatefulBuilder(builder: (d, set) => AlertDialog(title: const Text('Yeni PIN'), content: TextField(controller: c, autofocus: true, keyboardType: TextInputType.number, maxLength: 4, inputFormatters: [FilteringTextInputFormatter.digitsOnly], decoration: const InputDecoration(labelText: '4 hane'), onChanged: (_) => set(() {})),
         actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('Vazgeç')), FilledButton(onPressed: c.text.length == 4 ? () => Navigator.pop(d, c.text) : null, child: const Text('Kaydet'))]))); }

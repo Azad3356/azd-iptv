@@ -5,8 +5,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'cast.dart';
+import 'library.dart';
 import 'models.dart';
+import 'native.dart';
+import 'relay.dart';
+import 'session.dart';
 import 'source.dart';
+import 'vpn.dart';
 import 'xtream.dart';
 
 enum Kind { live, movie, series }
@@ -60,9 +66,28 @@ class AppState extends ChangeNotifier {
   bool unlocked = false;
 
   // ayarlar
-  bool hls = false, hwdec = true, autoNext = true;
+  bool hls = false, hwdec = true, autoNext = true, autoPip = true, external = false;
   int bufferSecs = 10, epgShift = 0;
   String userAgent = defaultUserAgent;
+
+  // hizmetler (profilden bagimsiz)
+  final vpn = Vpn(), relay = Relay(), cast = Cast(), library = Library();
+  late final recorder = Recorder(library, relay);
+  late final downloads = Downloads(library, vpn);
+  late final casting = CastSession(this);
+  late final apple = AppleSession(this);
+
+  Map<String, String> headers([LiveChannel? c]) => {'User-Agent': (c?.userAgent.isNotEmpty ?? false) ? c!.userAgent : userAgent, if (c != null && c.referrer.isNotEmpty) 'Referer': c.referrer};
+  /// Cihazin baska bir programi/oynaticisi bu istegi bizim gibi yapamaz: VPN ya da ozel kimlik var.
+  bool needsRelay([LiveChannel? c]) => vpn.enabled || userAgent != defaultUserAgent || (c != null && (c.userAgent.isNotEmpty || c.referrer.isNotEmpty));
+  bool get oneLine => source?.account?.maxConnections == 1;
+  /// Kanali tek baglantiyla paylastiran akis; varsa surmekte olani kullanir.
+  Future<LiveHub> hub(LiveChannel c) async {
+    await relay.ensure(); final h = headers(c), a = source!.liveUrl(c, hls: hls), b = source!.liveUrl(c, hls: !hls);
+    return relay.hub(hubKey(c), c.name, [Src(a, h), if (b != a) Src(b, h)]);
+  }
+  String hubKey(LiveChannel c) => '${profile?.id}:${c.key}';
+  bool hidden(Saved s) => hasPin && !unlocked && locked.contains(s.cat);
 
   Net _net() => Net(userAgent: userAgent);
   Directory _dir(String id) => Directory('${_root.path}/azd_iptv/$id');
@@ -71,17 +96,28 @@ class AppState extends ChangeNotifier {
     _p = await SharedPreferences.getInstance();
     _root = await getApplicationSupportDirectory();
     hls = _p.getBool('hls') ?? false; hwdec = _p.getBool('hwdec') ?? true; autoNext = _p.getBool('autoNext') ?? true;
-    bufferSecs = _p.getInt('buffer') ?? 10; epgShift = _p.getInt('epgShift') ?? 0; userAgent = _p.getString('ua') ?? defaultUserAgent;
+    bufferSecs = _p.getInt('buffer') ?? 10; epgShift = _p.getInt('epgShift') ?? 0; autoPip = _p.getBool('autoPip') ?? true; external = _p.getBool('external') ?? false; userAgent = _p.getString('ua') ?? defaultUserAgent;
     try {
       final s = await secrets.read('profiles');
       if (s != null) profiles = [for (final j in jsonDecode(s) as List) Profile.fromJson((j as Map).cast<String, dynamic>())];
       _pin = await secrets.read('pin') ?? '';
     } catch (_) { profiles = []; }
+    HttpOverrides.global = VpnOverrides(vpn);
+    vpn.onRoute = () { relay.reconnect(); unawaited(downloads.proxy()); };
+    try { final v = await secrets.read('vpn'); if (v != null) { final j = jsonDecode(v) as Map; vpn.confs = [for (final e in j['l'] as List) VpnConf.of(e as Map)]; vpn.sel = toInt(j['s']); vpn.enabled = j['on'] == true && vpn.current != null; } } catch (_) {}
+    await library.init(); unawaited(Native.init());
+    if (vpn.enabled) await vpn.start().timeout(const Duration(seconds: 8), onTimeout: () {}); // liste istegi tunelden once cikmasin
+    await downloads.init();
     ready = true;
     final last = _p.getString('last'), p = profiles.where((e) => e.id == last).firstOrNull;
     notifyListeners();
     if (p != null) unawaited(open(p));
   }
+
+  Future<void> saveVpn() => secrets.write('vpn', vpn.confs.isEmpty ? null : jsonEncode({'l': [for (final c in vpn.confs) c.toJson()], 's': vpn.sel, 'on': vpn.enabled}));
+  /// Uygulama yeniden one geldi.
+  Future<void> resumed() => _res ??= () async { try { await relay.revive(); await vpn.revive(); } finally { _res = null; } }();
+  Future<void>? _res;
 
   Future<void> _saveProfiles() => secrets.write('profiles', jsonEncode([for (final p in profiles) p.toJson()]));
 
@@ -199,7 +235,9 @@ class AppState extends ChangeNotifier {
   }
 
   // ---- ayarlar
-  Future<void> set({bool? hls, bool? hwdec, bool? autoNext, int? buffer, int? epgShift, String? ua}) async {
+  Future<void> set({bool? hls, bool? hwdec, bool? autoNext, int? buffer, int? epgShift, String? ua, bool? autoPip, bool? external}) async {
+    if (autoPip != null) { this.autoPip = autoPip; await _p.setBool('autoPip', autoPip); }
+    if (external != null) { this.external = external; await _p.setBool('external', external); }
     if (hls != null) { this.hls = hls; await _p.setBool('hls', hls); }
     if (hwdec != null) { this.hwdec = hwdec; await _p.setBool('hwdec', hwdec); }
     if (autoNext != null) { this.autoNext = autoNext; await _p.setBool('autoNext', autoNext); }

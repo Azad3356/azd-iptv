@@ -5,14 +5,14 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../core/app_state.dart';
+import '../core/cast.dart';
 import '../core/models.dart';
+import '../core/native.dart';
+import '../core/session.dart';
+import 'cast.dart';
 import 'common.dart';
-
-class VodItem {
-  final String title, sub, url;
-  final HistoryItem? history; // null: gecmise yazma (arsiv)
-  const VodItem({required this.title, this.sub = '', required this.url, this.history});
-}
+import 'launch.dart';
+export '../core/session.dart' show VodItem;
 
 /// Ayarlari uygulanmis oynatici. Canli yayinda kopan TS baglantisini mpv kendisi de yeniler.
 Player makePlayer(AppState app, {required bool live, bool small = false}) {
@@ -31,7 +31,21 @@ Player makePlayer(AppState app, {required bool live, bool small = false}) {
   return p;
 }
 VideoController makeController(AppState app, Player p) => VideoController(p, configuration: VideoControllerConfiguration(enableHardwareAcceleration: app.hwdec));
-Map<String, String> headersFor(AppState app, [LiveChannel? c]) => {'User-Agent': (c?.userAgent.isNotEmpty ?? false) ? c!.userAgent : app.userAgent, if (c != null && c.referrer.isNotEmpty) 'Referer': c.referrer};
+class VpnBlocked implements Exception {}
+/// Adresi acar. VPN aciksa internet adresleri tunelden gecer; tunelden gecemeyecek turler (rtmp, rtsp, udp) acilmaz.
+Future<void> openMedia(AppState app, Player p, String url, {Map<String, String> headers = const {}, Duration? start}) async {
+  final u = Uri.tryParse(url), web = u != null && (u.scheme == 'http' || u.scheme == 'https'), local = u == null || !u.hasScheme || u.scheme == 'file' || u.host == '127.0.0.1', port = local ? null : app.vpn.proxyPort, n = p.platform;
+  if (port != null && !web) throw VpnBlocked();
+  if (n is NativePlayer) await n.setProperty('http-proxy', port == null ? '' : 'http://127.0.0.1:$port');
+  await p.open(Media(url, httpHeaders: headers, start: start));
+}
+
+/// Durdurur ve sunucu baglantisi gercekten kapanana kadar bekler (tek baglantili abonelikte yenisi reddedilmesin).
+Future<void> letGo(Player p) async {
+  await p.stop(); final n = p.platform; if (n is! NativePlayer) return;
+  for (var i = 0; i < 40; i++) { try { if (await n.getProperty('idle-active') == 'yes') break; } catch (_) { break; } await Future.delayed(const Duration(milliseconds: 50)); }
+  await Future.delayed(const Duration(milliseconds: 300));
+}
 
 class PlayerScreen extends StatefulWidget {
   final List<LiveChannel>? channels;
@@ -65,7 +79,7 @@ class PlayerScreenState extends State<PlayerScreen> {
   List<Programme> epg = const [];
   String num_ = '';
   int _saved = 0;
-  bool _bg = false;
+  bool _bg = false, _pip = false, _held = false, _out = false, _block = false; // _out: sistem oynaticisi one gecti
   late final AppLifecycleListener _life;
 
   bool get live => widget.channels != null;
@@ -88,35 +102,49 @@ class PlayerScreenState extends State<PlayerScreen> {
       p.stream.audioParams.listen((a) { if ((a.sampleRate ?? 0) > 0 && p.state.position > Duration.zero) _ok(); }), // radyo kanallari
     ]);
     _life = AppLifecycleListener(onHide: _hidden, onShow: _shown);
+    _subs.add(p.stream.playing.listen((_) => _pipState()));
+    Native.pip.add(_onPip); Native.onPipToggle = () => p.playOrPause();
+    app.recorder.addListener(_rec);
+    if (app.oneLine && (live || item.saved == null)) { _held = true; app.downloads.hold(); }
     _watch = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
     _play();
     _poke();
   }
 
   // Arka planda: canli yayin kapanir (aboneligin baglantisini mesgul etmesin), film duraklar ve yeri kaydedilir.
-  void _hidden() { _bg = true; _retryT?.cancel(); _save(); if (live) { p.stop(); } else { p.pause(); } }
-  void _shown() { if (!_bg) return; _bg = false; if (live) { _play(); } else { if (!started) _play(); _poke(); } }
+  void _hidden() { if (_out) return; _bg = true; _retryT?.cancel(); _save(); if (live) { p.stop(); } else { p.pause(); } }
+  void _onPip(bool on) { if (!mounted) return; setState(() { _pip = on; if (on) ui = false; }); if (!on && !_bg) _poke(); }
+  void _pipState() { final w = p.state.width ?? 16, h = p.state.height ?? 9; Native.pipState(auto: app.autoPip && Native.pipOk && !lock, playing: p.state.playing, w: w, h: h); }
+  void _rec() { if (!mounted) return; final e = app.recorder.error; if (!app.recorder.on && e != null) { app.recorder.error = null; _say(e); } setState(() {}); }
+  Future<void> _shown() async { if (!_bg || _out) return; await app.resumed(); if (!mounted) return; _bg = false; if (live) { _play(); } else { if (!started) _play(); _poke(); } }
 
   Future<void> _play({bool keepTries = false}) async {
     final g = ++_gen;
-    _retryT?.cancel();
+    _retryT?.cancel(); _block = false;
     if (!keepTries) { tries = 0; _alt = false; }
     setState(() { started = false; failed = false; note = tries == 0 ? 'Açılıyor…' : 'Yeniden bağlanıyor… ($tries)'; });
     _lastMove = DateTime.now(); _lastPos = Duration.zero;
     String url; Duration? start; Map<String, String> h;
     if (live) {
+      if (_busyElsewhere) { _refuse('${app.recorder.item?.title} kaydediliyor. Aboneliğin aynı anda tek bağlantıya izin veriyor; başka kanal açmak kaydı bozar.'); return; }
       // Iki kez acilamazsa diger bicimi dene (ts <-> m3u8): paneller bazen yalniz birini verir.
-      url = app.source!.liveUrl(ch, hls: _alt ? !app.hls : app.hls); h = headersFor(app, ch);
+      // Kanal kaydediliyorsa ayni baglantiyi paylas: sunucu tek izleyici gorur.
+      final hub = app.relay.active(app.hubKey(ch));
+      if (hub != null) { url = app.relay.hubUrl(hub); h = const {}; } else { url = app.source!.liveUrl(ch, hls: _alt ? !app.hls : app.hls); h = app.headers(ch); }
       if (tries == 0) { app.remember(HistoryItem(key: ch.key, id: ch.id, name: ch.name, image: ch.logo, at: DateTime.now().millisecondsSinceEpoch), notify: false); _loadEpg(); }
     } else {
-      url = item.url; h = headersFor(app); final old = item.history == null ? null : app.historyOf(item.history!.key);
+      url = item.saved == null ? item.url : app.library.file(item.saved!).path; h = item.saved == null ? app.headers() : const {}; final old = item.history == null ? null : app.historyOf(item.history!.key);
       final at = tries > 0 && _saved > 0 ? _saved : (old != null && !old.finished ? old.pos : 0);
       if (at > 15) start = Duration(seconds: at - 3);
     }
-    try { await p.open(Media(url, httpHeaders: h, start: start)); } catch (_) { if (g == _gen) _problem(); }
+    try { await openMedia(app, p, url, headers: h, start: start); }
+    on VpnBlocked { if (g == _gen && mounted) _refuse('Bu yayının bağlantı türü VPN üzerinden açılamıyor. İzlemek için VPN\'i kapatman gerekir.'); }
+    catch (_) { if (g == _gen) _problem(); }
   }
 
-  void _ok() { if (!started && mounted) setState(() { started = true; tries = 0; note = null; failed = false; _lastMove = DateTime.now(); }); }
+  /// Bu kanal bilerek acilmiyor: eski goruntuyu de durdur, yoksa uyarinin arkasinda oynamaya devam eder.
+  void _refuse(String t) { _block = true; p.stop(); _hide?.cancel(); setState(() { started = false; failed = true; ui = true; note = t; }); }
+  void _ok() { if (!started && !_block && mounted) setState(() { started = true; tries = 0; note = null; failed = false; _lastMove = DateTime.now(); }); _pipState(); }
 
   void _problem() {
     if (!mounted || _bg || (_retryT?.isActive ?? false) || failed) return;
@@ -154,6 +182,49 @@ class PlayerScreenState extends State<PlayerScreen> {
     app.remember(h.at_(done ? d : s, d), notify: false);
   }
 
+  bool get _recHere => app.recorder.on && live && app.recorder.chKey == app.hubKey(ch);
+  bool get _busyElsewhere => app.oneLine && app.recorder.on && !_recHere;
+
+  // ---- kayit
+  void _recMenu() {
+    if (_recHere) { _sheet('Kayıt · ${dur(DateTime.now().difference(app.recorder.began!))} · ${size(app.recorder.bytes)}', [('⏹️  Kaydı durdur', false, _recStop), ('▶️  Kayda devam', false, () {})]); return; }
+    final now = epg.where((e) => e.isNow()).firstOrNull;
+    _sheet(app.recorder.on ? 'Kaydet (${app.recorder.item!.title} kaydı durur)' : 'Kaydet', [
+      ('⏺️  Ben durdurana kadar', false, () => _record(null)),
+      if (now != null) ('⏺️  Program bitene kadar (${hm(now.end)})', false, () => _record(now.end.add(const Duration(minutes: 2)))),
+      for (final m in [30, 60, 120, 180]) ('⏺️  ${m < 60 ? '$m dakika' : '${m ~/ 60} saat'}', false, () => _record(DateTime.now().add(Duration(minutes: m)))),
+    ]);
+  }
+  Future<void> _record(DateTime? until) async {
+    final c = ch, now = epg.where((e) => e.isNow()).firstOrNull; _retryT?.cancel(); setState(() => note = 'Kayıt başlıyor…'); _gen++;
+    try {
+      await app.recorder.stop(); await letGo(p); // once kendi baglantimizi birak: tek baglantili abonelikler icin
+      final h = await app.hub(c); await app.recorder.start(h, key: app.hubKey(c), title: now == null ? c.name : '${c.name} - ${now.title}', image: c.logo, cat: 'live:${c.categoryId}', until: until);
+      if (mounted) { _say('Kayıt başladı'); await _play(); }
+    } catch (_) { if (mounted) { _say('Kayıt başlatılamadı'); await _play(); } }
+  }
+  Future<void> _recStop() async { final s = await app.recorder.stop(); if (mounted) _say(s == null ? 'Kayıt oluşmadı' : 'Kaydedildi · ${dur(Duration(seconds: s.secs))} · ${size(s.bytes)}'); }
+
+  // ---- baska ekranda oynatma
+  int get _posNow => live ? 0 : p.state.position.inSeconds;
+  Future<void> _castNow() async {
+    _hide?.cancel(); final at = _posNow; Future<void> before() async { _gen++; _retryT?.cancel(); _save(); await letGo(p); }
+    if (app.cast.state != CastState.connected) { final ok = await pickCast(context, airplay: isIOS ? () => _apple(false) : null); if (ok != true || !mounted) { _poke(); return; } }
+    await castThis(context, channels: widget.channels, items: widget.items, index: ix, start: live || at < 5 ? null : at, replace: true, before: before);
+  }
+  /// iPhone: ayni yayini sistem oynaticisinda acar; AirPlay dugmesi ve kucuk pencere oradadir.
+  Future<void> _apple(bool pip) async {
+    final at = _posNow, c = live ? ch : null, v = live ? null : item; _hide?.cancel(); _gen++; _retryT?.cancel(); _save(); _bg = _out = true; await letGo(p); if (!mounted) return;
+    setState(() { note = 'Sistem oynatıcısı hazırlanıyor…'; started = false; });
+    void resume(String? e) { if (!mounted) return; _bg = _out = false; _saved = 0; _play(); _poke(); if (e != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e), duration: const Duration(seconds: 6))); }
+    app.apple.onPip = () { if (mounted) Navigator.maybePop(context); }; // kucuk pencere acildi: listelere don
+    app.apple.onClosed = (pos, e) => resume(e);
+    try { await app.apple.open(ch: c, v: v, start: at); if (pip && mounted) _say('Küçük pencere için oynatıcıdaki ⧉ simgesine dokun'); } catch (e) { resume(e is CastException ? e.message : 'Sistem oynatıcısı açılamadı.'); }
+  }
+  Future<void> _pipNow() async { if (isIOS) { await _apple(true); return; } _pipState(); if (!await Native.enterPip() && mounted) _say('Küçük pencere bu cihazda kapalı'); }
+  Future<void> _external() async { final c = live ? ch : null, v = live ? null : item; _save(); await p.pause(); if (mounted && !await openExternal(context, ch: c, v: v)) p.play(); }
+  void _download() { final h = item.history!; download(context, url: item.url, key: h.key, title: item.title, sub: item.sub, image: item.image, itemId: h.id, seriesId: h.seriesId, cat: item.cat, ext: item.ext); _poke(); }
+
   Future<void> _loadEpg() async { final c = ch, l = await app.epg(c); if (mounted && live && c.id == ch.id) setState(() => epg = l); }
 
   void go(int d) {
@@ -172,7 +243,8 @@ class PlayerScreenState extends State<PlayerScreen> {
 
   @override
   void dispose() {
-    _save(); _life.dispose();
+    _save(); _life.dispose(); _gen++;
+    Native.pip.remove(_onPip); Native.onPipToggle = null; Native.pipState(auto: false, playing: false); app.recorder.removeListener(_rec); if (_held) app.downloads.release();
     final a = app; // onceki ekran 'Devam et'i ve cubuklari hemen gostersin
     WidgetsBinding.instance.addPostFrameCallback((_) => a.touch());
     for (final t in [_hide, _watch, _sleep, _retryT, _numT, _toastT]) { t?.cancel(); }
@@ -236,6 +308,8 @@ class PlayerScreenState extends State<PlayerScreen> {
     ]);
   }
   void _more() => _sheet('Seçenekler', [
+        ('📤  Harici oynatıcıda aç', false, _external),
+        if (!live && item.saved == null && item.history != null) ('⬇️  İndir', false, _download),
         for (final (n, f) in [('Sığdır', BoxFit.contain), ('Doldur (kırp)', BoxFit.cover), ('Ger', BoxFit.fill)]) ('🖥️  Görüntü: $n', fit == f, () => setState(() => fit = f)),
         if (!live) for (final r in [0.75, 1.0, 1.25, 1.5, 2.0]) ('⏩  Hız: ${r}x', p.state.rate == r, () => p.setRate(r)),
         for (final m in [15, 30, 60, 120]) ('🌙  $m dakika sonra kapat', false, () { setState(() => sleepAt = DateTime.now().add(Duration(minutes: m))); _say('$m dk sonra kapanacak'); }),
@@ -245,6 +319,7 @@ class PlayerScreenState extends State<PlayerScreen> {
   @override
   Widget build(BuildContext context) {
     final z = MediaQuery.sizeOf(context);
+    if (_pip) return Scaffold(backgroundColor: Colors.black, body: Video(controller: vc, controls: NoVideoControls, pauseUponEnteringBackgroundMode: false, fit: BoxFit.contain, fill: Colors.black, wakelock: false));
     return PopScope(canPop: !lock, child: Scaffold(backgroundColor: Colors.black, body: Focus(focusNode: _root, autofocus: true, onKeyEvent: _key, child: GestureDetector(behavior: HitTestBehavior.opaque,
         onTap: () { if (ui) { _hide?.cancel(); setState(() => ui = false); } else { _poke(); } },
         onDoubleTapDown: lock ? null : (d) => live ? _toggle() : _seek(d.localPosition.dx < z.width / 2 ? -10 : 10), onDoubleTap: lock ? null : () {},
@@ -265,7 +340,7 @@ class PlayerScreenState extends State<PlayerScreen> {
   Widget _noteBox() => Center(child: Container(constraints: const BoxConstraints(maxWidth: 420), padding: const EdgeInsets.all(20), decoration: BoxDecoration(color: Colors.black.withValues(alpha: .6), borderRadius: BorderRadius.circular(16)), child: Column(mainAxisSize: MainAxisSize.min, children: [
         if (failed) const Icon(Icons.signal_wifi_bad, size: 38, color: kAccent) else const SizedBox(width: 34, height: 34, child: CircularProgressIndicator(strokeWidth: 3)),
         const SizedBox(height: 12), Text(note!, textAlign: TextAlign.center),
-        if (failed) Padding(padding: const EdgeInsets.only(top: 14), child: Wrap(spacing: 10, children: [FilledButton(autofocus: true, onPressed: _play, child: const Text('Tekrar dene')), if (live && count > 1) OutlinedButton(onPressed: () => go(1), child: const Text('Sonraki kanal'))])),
+        if (failed) Padding(padding: const EdgeInsets.only(top: 14), child: Wrap(spacing: 10, children: [if (live && _busyElsewhere) FilledButton(autofocus: true, onPressed: () async { await app.recorder.stop(); if (mounted) _play(); }, child: const Text('Kaydı durdur ve izle')) else FilledButton(autofocus: true, onPressed: _play, child: const Text('Tekrar dene')), if (live && count > 1) OutlinedButton(onPressed: () => go(1), child: const Text('Sonraki kanal'))])),
       ])));
 
   Widget _btn(IconData i, String tip, VoidCallback f, {double size = 26, Color? c}) => IconButton(tooltip: tip, focusColor: const Color(0x66FFB224), iconSize: size, color: c ?? Colors.white, onPressed: () { _poke(); f(); }, icon: Icon(i));
@@ -282,6 +357,7 @@ class PlayerScreenState extends State<PlayerScreen> {
               if (sub.isNotEmpty) Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFFCBD2DE), fontSize: 13))])),
             if (sleepAt != null) Text('🌙 ${sleepAt!.difference(DateTime.now()).inMinutes + 1} dk  ', style: const TextStyle(color: kMuted)),
             if (live) _btn(app.isFav(ch.key) ? Icons.favorite : Icons.favorite_border, 'Favori', () => setState(() => app.toggleFav(ch.key)), c: app.isFav(ch.key) ? kAccent : null),
+            _btn(Icons.cast_rounded, 'Televizyona yansıt', _castNow), if (Native.pipOk || isIOS) _btn(Icons.picture_in_picture_alt_rounded, 'Küçük pencere', _pipNow),
             _btn(Icons.lock_open, 'Ekranı kilitle', () => setState(() => lock = true)),
           ]),
           const Spacer(),
@@ -298,7 +374,8 @@ class PlayerScreenState extends State<PlayerScreen> {
           Row(children: [
             if (live) ...[const SizedBox(width: 10), const Icon(Icons.circle, size: 10, color: Color(0xFFFF4D4D)), const SizedBox(width: 6), const Text('CANLI', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
               Expanded(child: Padding(padding: const EdgeInsets.only(left: 14), child: Text(next == null ? '' : 'Sırada ${hm(next.start)}  ${next.title}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFFCBD2DE), fontSize: 13)))),
-              _btn(Icons.list_rounded, 'Kanal listesi', _openList)] else const Spacer(),
+              if (_recHere) Text('KAYIT ${dur(DateTime.now().difference(app.recorder.began!))}', style: const TextStyle(color: Color(0xFFFF4D4D), fontWeight: FontWeight.w800, fontSize: 12)),
+              _btn(_recHere ? Icons.stop_circle_rounded : Icons.fiber_manual_record_outlined, _recHere ? 'Kaydı durdur' : 'Kaydet', _recMenu, c: const Color(0xFFFF6B6B)), _btn(Icons.list_rounded, 'Kanal listesi', _openList)] else const Spacer(),
             _btn(Icons.subtitles_outlined, 'Ses ve altyazı', _tracks), _btn(Icons.tune_rounded, 'Seçenekler', _more),
           ]),
         ])));
@@ -327,7 +404,7 @@ class _MultiState extends State<MultiScreen> {
   final _p = List<(LiveChannel, Player, VideoController)?>.filled(4, null);
   int n = 4, sel = 0;
   late final _life = AppLifecycleListener(onHide: () { for (final e in _p) { e?.$2.stop(); } }, onShow: () { for (final e in _p) { if (e != null) _open(e.$2, e.$1); } });
-  Future<void> _open(Player p, LiveChannel c) => p.open(Media(app.source!.liveUrl(c, hls: app.hls), httpHeaders: headersFor(app, c)));
+  Future<void> _open(Player p, LiveChannel c) async { final h = app.relay.active(app.hubKey(c)); try { await (h != null ? openMedia(app, p, app.relay.hubUrl(h)) : openMedia(app, p, app.source!.liveUrl(c, hls: app.hls), headers: app.headers(c))); } on VpnBlocked { if (mounted) say(context, 'Bu yayın türü VPN üzerinden açılamıyor.'); } }
   @override void initState() { super.initState(); _life; WakelockPlus.enable().catchError((_) {}); SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]); }
   @override void dispose() { _life.dispose(); for (final e in _p) { e?.$2.dispose(); } WakelockPlus.disable().catchError((_) {}); SystemChrome.setPreferredOrientations(const []); super.dispose(); }
   void _select(int i) { setState(() => sel = i); for (var k = 0; k < 4; k++) { _p[k]?.$2.setVolume(k == i ? 100 : 0); } }

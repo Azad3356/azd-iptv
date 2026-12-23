@@ -6,6 +6,15 @@ import 'package:azd_iptv/main.dart';
 import 'package:azd_iptv/ui/common.dart';
 import 'package:azd_iptv/ui/home.dart';
 import 'package:azd_iptv/ui/player.dart';
+import 'package:azd_iptv/ui/cast.dart';
+import 'package:azd_iptv/ui/library.dart';
+import 'package:azd_iptv/ui/tools.dart';
+import 'package:azd_iptv/core/library.dart';
+import 'package:azd_iptv/core/models.dart';
+import 'package:azd_iptv/core/vpn.dart';
+import '../tool/fake_cast.dart';
+// ignore: depend_on_referenced_packages
+import 'package:connectivity_plus_platform_interface/connectivity_plus_platform_interface.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,9 +27,13 @@ final mock = Platform.environment['AZD_MOCK']!, shots = Platform.environment['AZ
 final only = (Platform.environment['AZD_ONLY'] ?? '').split(',');
 void scenario(String n, Future<void> Function(WidgetTester) f, {Timeout? timeout}) { if (only.any(n.startsWith)) testWidgets(n, (t) async { await f(t); FocusManager.instance.primaryFocus?.unfocus(); await t.pump(const Duration(milliseconds: 200)); await t.pumpWidget(const SizedBox()); await t.pump(const Duration(seconds: 1)); }, timeout: timeout); }
 
+/// Test makinesinde NetworkManager yok; indirme eklentisi yalniz "ag var mi" diye sorar.
+class _Net extends ConnectivityPlatform { @override Future<List<ConnectivityResult>> checkConnectivity() async => [ConnectivityResult.wifi]; @override Stream<List<ConnectivityResult>> get onConnectivityChanged => Stream.value([ConnectivityResult.wifi]); }
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized().framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
   MediaKit.ensureInitialized();
+  ConnectivityPlatform.instance = _Net();
 
   Future<void> wait(WidgetTester t, bool Function() ok, String what, {int secs = 15}) async {
     final end = DateTime.now().add(Duration(seconds: secs));
@@ -38,7 +51,7 @@ void main() {
   Future<void> login(WidgetTester t, String pass) async {
     await t.enterText(find.widgetWithText(TextField, 'Sunucu adresi'), mock.replaceFirst('http://', '')); await t.enterText(find.widgetWithText(TextField, 'Kullanıcı adı'), 'azad'); await t.enterText(find.widgetWithText(TextField, 'Şifre'), pass);
     await tap(t, find.text('Bağlan')); }
-  Future<AppState> ready(WidgetTester t) async { (await SharedPreferences.getInstance()).clear(); final a = await boot(t); await see(t, find.text('Bağlan')); await login(t, 'gizli1'); await see(t, find.byType(Shell), secs: 25); return a; }
+  Future<AppState> ready(WidgetTester t, {String user = 'azad'}) async { (await SharedPreferences.getInstance()).clear(); final a = await boot(t); await see(t, find.text('Bağlan')); if (user == 'azad') { await login(t, 'gizli1'); } else { await a.addProfile(Profile(id: 'tek', name: 'Tek', type: SourceType.xtream, server: mock, username: user, password: 'gizli1')); } await see(t, find.byType(Shell), secs: 25); return a; }
   Future<void> nav(WidgetTester t, String n) => tap(t, find.descendant(of: find.byType(isWide(t.element(find.byType(Shell))) ? NavigationRail : NavigationBar), matching: find.text(n)));
 
   scenario('giris: yanlis sifre anlasilir hata, dogru sifre ana sayfa', (t) async {
@@ -133,6 +146,54 @@ void main() {
     await key(l); await t.pump(const Duration(milliseconds: 600)); await shot(t, '18-kumanda-kanal-listesi');
     await t.binding.handlePopRoute(); await t.pump(const Duration(milliseconds: 600)); if (find.byType(PlayerScreen).evaluate().isNotEmpty) { await t.binding.handlePopRoute(); await t.pump(const Duration(milliseconds: 900)); }
     expect(find.byType(PlayerScreen), findsNothing);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+  int most(String l) => RegExp(r'^ACIK (\d+)$', multiLine: true).allMatches(l).fold(0, (a, m) => int.parse(m[1]!) > a ? int.parse(m[1]!) : a);
+  Future<void> ctl(WidgetTester t, String tip) async { if (!pl(t).ui) { await t.tapAt(const Offset(200, 200)); await t.pump(const Duration(milliseconds: 500)); } await t.tap(find.byTooltip(tip).first); await t.pump(const Duration(milliseconds: 600)); }
+
+  scenario('kayit: tek baglantiyla izlenirken kaydedilir, kayit oynar ve silinir', (t) async {
+    final a = await ready(t, user: 'tek'); expect(a.oneLine, isTrue); await nav(t, 'Canlı TV'); await tap(t, find.text('TRT 1 HD')); await playing(t, 'canli');
+    await ctl(t, 'Kaydet'); await see(t, find.textContaining('Program bitene kadar')); await shot(t, '20-kayit-secenek'); await tap(t, find.textContaining('Ben durdurana kadar')); await wait(t, () => a.recorder.on, 'kayit basladi'); await playing(t, 'kayit surerken izleme');
+    await t.pump(const Duration(seconds: 5)); if (!pl(t).ui) await t.tapAt(const Offset(200, 200)); await shot(t, '21-kayit'); expect(most(await log(t)), 1, reason: 'sunucu hep tek baglanti gormeli');
+    pl(t).go(1); await see(t, find.text('Kaydı durdur ve izle')); await shot(t, '22-tek-baglanti'); expect(a.recorder.on, isTrue); pl(t).go(-1); await playing(t, 'kayittaki kanala donus');
+    await back(t); expect(find.textContaining('Kaydediliyor: TRT 1 HD'), findsOneWidget); final s0 = a.recorder.secs; await wait(t, () => a.recorder.secs > s0 + 3, 'oynatici kapaliyken kayit surer'); await shot(t, '23-serit');
+    await tap(t, find.byTooltip('Kaydı durdur')); await wait(t, () => !a.recorder.on, 'durdu'); final s = a.library.items.single; expect(s.secs, greaterThan(8)); expect(await a.library.file(s).length(), s.bytes); await wait(t, () => a.relay.hubs.isEmpty, 'baglanti birakildi');
+    await tap(t, find.byTooltip('İndirilenler ve kayıtlar')); await see(t, find.byType(LibraryScreen)); await shot(t, '24-kitaplik'); await tap(t, find.textContaining('TRT 1 HD')); await playing(t, 'kayit oynar'); expect(pl(t).p.state.duration.inSeconds, inInclusiveRange(s.secs - 3, s.secs + 3)); await pl(t).p.seek(const Duration(seconds: 6)); await wait(t, () => pl(t).p.state.position.inSeconds >= 6, 'kayitta sarma'); await back(t);
+    await tap(t, find.byTooltip('Seçenekler')); await tap(t, find.text('Sil')); await tap(t, find.widgetWithText(FilledButton, 'Sil')); await see(t, find.text('Henüz bir şey yok')); expect(a.library.file(s).existsSync(), isFalse); await back(t);
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  scenario('yansit: cihaza baglan, kanal, film, burada devam et', (t) async {
+    final tv = await FakeCast.start(); final a = await ready(t); await nav(t, 'Canlı TV'); await tap(t, find.text('TRT 1 HD')); await playing(t, 'canli'); await ctl(t, 'Televizyona yansıt'); await see(t, find.text('IP adresiyle bağlan')); await t.pump(const Duration(seconds: 1)); await shot(t, '25-cihaz-sec');
+    await tap(t, find.text('IP adresiyle bağlan')); await t.enterText(find.byType(TextField).last, '127.0.0.1:${tv.port}'); await tap(t, find.widgetWithText(FilledButton, 'Bağlan')); await see(t, find.byType(CastScreen)); await wait(t, () => a.cast.playing, 'televizyonda oynuyor', secs: 30); await shot(t, '26-yansitma');
+    expect(tv.problem, ''); expect(tv.media!['streamType'], 'LIVE'); expect(most(await log(t)), 1, reason: 'telefondaki izleme kapanip tek baglantiyla yansitilmali'); expect(find.byType(PlayerScreen), findsNothing);
+    a.casting.go(1); await wait(t, () => a.cast.media?.title == 'Kanal D HD' && a.cast.playing && !a.casting.loading, 'kanal degisti', secs: 30); await wait(t, () => a.relay.hubs.length == 1, 'eski kanal birakildi'); await back(t); expect(find.textContaining('Kanal D HD'), findsWidgets); await shot(t, '27-serit-yansitma');
+    await nav(t, 'Filmler'); await tap(t, find.text('Şampiyon')); await tap(t, find.text('Oynat')); await see(t, find.byType(CastScreen)); await wait(t, () => tv.media!['streamType'] == 'BUFFERED' && a.cast.playing, 'film televizyonda'); expect('${tv.media!['contentId']}', '$mock/movie/azad/gizli1/501.mkv'); expect(tv.media!['contentType'], 'video/x-matroska'); await wait(t, () => a.relay.hubs.isEmpty, 'canli birakildi');
+    a.cast.seek(40); await wait(t, () => tv.pos == 40, 'sarma'); await t.pump(const Duration(seconds: 1)); await shot(t, '28-film-yansitma'); await tap(t, find.text('Burada devam et')); await playing(t, 'burada', secs: 30); expect(tv.launched, isFalse); expect(pl(t).p.state.position.inSeconds, greaterThan(34)); await back(t); await tv.stop();
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  scenario('indir: film, duraklat-surdur, cevrimdisi oynat, sezon', (t) async {
+    final a = await ready(t); expect(a.downloads.ok, isTrue); await nav(t, 'Filmler'); await tap(t, find.text('Dağ')); await see(t, find.text('İndir')); await shot(t, '29-film-dugmeler'); await tap(t, find.text('İndir')); final k = 'movie:502';
+    await wait(t, () => (a.downloads.forKey(k)?.progress ?? 0) > .25, 'ilerleme', secs: 30); await back(t); await tap(t, find.byTooltip('İndirilenler ve kayıtlar')); await see(t, find.text('İndiriliyor')); await shot(t, '30-indiriliyor');
+    await tap(t, find.byTooltip('Duraklat')); await wait(t, () => a.downloads.forKey(k)?.state == JobState.paused, 'duraklatildi'); await t.pump(const Duration(seconds: 1)); await tap(t, find.byTooltip('Sürdür')); await wait(t, () => a.library.forKey(k) != null, 'tamam', secs: 40); expect(await log(t), matches(RegExp(r'502\.mkv .*RANGE=bytes=[1-9]'))); final s = a.library.forKey(k)!; expect(a.library.file(s).lengthSync(), File(Platform.environment['AZD_MEDIA']!).lengthSync()); expect(a.library.file(s).readAsBytesSync(), File(Platform.environment['AZD_MEDIA']!).readAsBytesSync(), reason: 'surdurulen dosya birebir ayni');
+    final n = '/502.mkv'.allMatches(await log(t)).length; await tap(t, find.text('Dağ')); await playing(t, 'indirilen oynar'); await pl(t).p.seek(const Duration(seconds: 30)); await wait(t, () => pl(t).p.state.position.inSeconds > 31, 'sarma'); expect('/502.mkv'.allMatches(await log(t)).length, n, reason: 'cihazdan oynamali'); await back(t); await back(t); expect(a.historyOf(k)!.pos, greaterThan(28));
+    await nav(t, 'Diziler'); await tap(t, find.text('Kuruluş')); await tap(t, find.text('Sezonu indir')); await tap(t, find.widgetWithText(FilledButton, 'İndir')); final eps = a.library.items; await wait(t, () => a.library.items.where((e) => e.seriesId == '701').length >= 2 && a.downloads.jobs.isEmpty, 'sezon indi (${eps.length})', secs: 40); await shot(t, '31-sezon'); await back(t);
+    for (final e in a.library.items.toList()) { await a.library.remove(e); }
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  scenario('vpn: liste, afis, canli, film, kayit ve indirme tunelden gecer', (t) async {
+    final conf = File(Platform.environment['AZD_WG']!).readAsStringSync(), port = Uri.parse(mock).port; (await SharedPreferences.getInstance()).clear(); final a = await boot(t); await see(t, find.text('Bağlan'));
+    final p = Profile(id: 'v', name: 'Tünel', type: SourceType.xtream, server: 'http://10.9.0.1:$port', username: 'azad', password: 'gizli1'); // bu adres yalniz tunelin icinde var
+    a.vpn.confs = [VpnConf('Ev', conf)]; await a.vpn.start(); expect(await a.vpn.settle(), isTrue, reason: a.vpn.error); await a.saveVpn(); await a.addProfile(p); await see(t, find.byType(Shell), secs: 25); expect(a.catalog.live, hasLength(411));
+    await nav(t, 'Canlı TV'); await tap(t, find.text('TRT 1 HD')); await playing(t, 'canli tunelden'); await ctl(t, 'Kaydet'); await tap(t, find.textContaining('Ben durdurana kadar')); await playing(t, 'kayit tunelden'); await wait(t, () => a.recorder.secs > 3, 'kayit'); await a.recorder.stop(); await back(t);
+    await nav(t, 'Filmler'); await tap(t, find.text('Şampiyon')); await tap(t, find.text('Oynat')); await playing(t, 'film tunelden'); await pl(t).p.seek(const Duration(seconds: 40)); await wait(t, () => pl(t).p.state.position.inSeconds > 41, 'sarma'); await back(t); await tap(t, find.text('İndir')); await wait(t, () => a.library.forKey('movie:501') != null, 'indirme tunelden', secs: 40); await back(t);
+    await nav(t, 'Ayarlar'); await tap(t, find.text('VPN')); await see(t, find.text('Bağlı')); await t.pump(const Duration(seconds: 1)); await shot(t, '32-vpn'); expect(a.vpn.rx, greaterThan(1000000));
+    final bad = conf.replaceFirst(RegExp(r'Endpoint = .*'), 'Endpoint = 127.0.0.1:9'); a.vpn.confs = [...a.vpn.confs, VpnConf('Bozuk', bad)]; a.vpn.sel = 1; await a.vpn.start(); final n = (await log(t)).length;
+    await wait(t, () => a.vpn.state == VpnState.noReply, 'yanitsiz sunucu', secs: 20); await shot(t, '33-vpn-yanitsiz'); await expectLater(a.source!.load(refresh: true).timeout(const Duration(seconds: 6)), throwsA(anything)); expect((await log(t)).length, n, reason: 'tunel yokken istek cikmamali');
+    await a.vpn.stop(); await back(t); for (final e in a.library.items.toList()) { await a.library.remove(e); } await a.secrets.write('vpn', null);
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
+  scenario('hiz: internet ve sunucu olculur', (t) async {
+    await ready(t); await nav(t, 'Ayarlar'); await shot(t, '34-ayarlar'); await tap(t, find.text('Hız testi')); await tap(t, find.text('Ölçümü başlat')); await t.pump(const Duration(seconds: 4)); await shot(t, '35-hiz'); final s = t.state<SpeedState>(find.byType(SpeedScreen)); await wait(t, () => !s.running, 'bitti', secs: 60); await shot(t, '36-hiz-sonuc');
+    expect((s.netErr, s.srvErr), (null, null)); expect(s.net.down, greaterThan(50)); expect(s.net.up, greaterThan(5)); expect(s.srvOk, isTrue); expect(s.srv.down, greaterThan(20)); await back(t);
   }, timeout: const Timeout(Duration(minutes: 2)));
 }
 

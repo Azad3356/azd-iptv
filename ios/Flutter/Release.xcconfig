@@ -1,1 +1,4 @@
 #include "Generated.xcconfig"
+// Uygulama ici VPN: once "vpn/build.sh ios" (benzetici icin iossim) calistirilmali
+LIBRARY_SEARCH_PATHS=$(inherited) $(PROJECT_DIR)/AzdVpn
+OTHER_LDFLAGS=$(inherited) -lazdvpn -lresolv -framework Security -framework CoreFoundation

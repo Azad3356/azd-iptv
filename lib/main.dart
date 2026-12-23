@@ -10,6 +10,7 @@ void main() {
   final app = AppState();
   runApp(AzdApp(app));
   app.init();
+  AppLifecycleListener(onShow: app.resumed); // uygulama omru boyunca yasar
 }
 
 class AzdApp extends StatelessWidget {

@@ -7,7 +7,7 @@ on:
       hedef:
         description: Ne derlensin?
         type: choice
-        options: [ios, android, hepsi]
+        options: [ios, benzetici, android, hepsi]
         default: ios
       mac:
         description: Mac turu (macos-latest cok beklerse Intel olani sec)
@@ -20,7 +20,7 @@ env:
   FLUTTER_VERSION: 3.50.4
 jobs:
   ios:
-    if: inputs.hedef != 'android'
+    if: inputs.hedef == 'ios' || inputs.hedef == 'hepsi'
     runs-on: ${{ inputs.mac }}
     timeout-minutes: 90
     steps:
@@ -30,6 +30,10 @@ jobs:
           git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - run: xcodebuild -version && flutter --version && pod --version
+      - uses: actions/setup-go@v6
+        with: { go-version-file: vpn/go.mod, cache-dependency-path: vpn/go.sum }
+      - name: Uygulama ici VPN kitapligi
+        run: vpn/build.sh ios
       - run: flutter pub get
       - run: flutter test
       - name: Imzasiz iOS derlemesi
@@ -38,20 +42,52 @@ jobs:
         run: |
           ls build/ios/iphoneos/Runner.app/Frameworks
           test -d build/ios/iphoneos/Runner.app/Frameworks/Mpv.framework   # video motoru pakette olmali
+          grep -aq 'AzdVpn\|wireguard' build/ios/iphoneos/Runner.app/Runner   # VPN kitapligi baglanmis olmali
           plutil -p build/ios/iphoneos/Runner.app/Info.plist | grep -E 'CFBundleIdentifier|CFBundleShortVersion|MinimumOSVersion|DisplayName'
           mkdir -p out/Payload
           cp -R build/ios/iphoneos/Runner.app out/Payload/
           cd out && zip -qry AZD-IPTV-imzasiz.ipa Payload && ls -la
       - uses: actions/upload-artifact@v6
         with: { name: AZD-IPTV-iOS, path: out/AZD-IPTV-imzasiz.ipa }
+  # Uygulamayi iPhone benzeticisinde gercekten calistirir: yayin, kayit, Apple oynaticisi (AirPlay yolu), VPN.
+  benzetici:
+    if: inputs.hedef == 'benzetici' || inputs.hedef == 'hepsi'
+    runs-on: ${{ inputs.mac }}
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: vpn/go.mod, cache-dependency-path: vpn/go.sum }
+      - name: Flutter kur
+        run: |
+          git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - run: vpn/build.sh iossim
+      - run: flutter pub get
+      - name: Benzeticiyi ac
+        run: |
+          id=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')][-1])")
+          echo "SIM=$id" >> "$GITHUB_ENV"; xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
+      - name: Dene
+        run: |
+          dart tool/mini_panel.dart 9100 > panel.txt 2>&1 &
+          (cd vpn && go build -o "$RUNNER_TEMP/wg" ./testsunucu) && "$RUNNER_TEMP/wg" 9100 "$RUNNER_TEMP/istemci.conf" &
+          sleep 20; set +e
+          flutter test integration_test/ios_test.dart -d "$SIM" --dart-define=AZD_WG="$RUNNER_TEMP/istemci.conf" 2>&1 | tee cikti.txt; k=${PIPESTATUS[0]}
+          # Ozeti acik not olarak yaz (gunluk indirilmeden de gorulsun)
+          grep -E "TAMAM:|apple:|Zaman|Expected|Actual|error:|Error|All tests|Some tests" cikti.txt | tail -9 | while read -r l; do echo "::notice::${l:0:400}"; done
+          exit $k
   android:
-    if: inputs.hedef != 'ios'
+    if: inputs.hedef == 'android' || inputs.hedef == 'hepsi'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '21' }
+      - uses: actions/setup-go@v6
+        with: { go-version-file: vpn/go.mod, cache-dependency-path: vpn/go.sum }
+      - run: vpn/build.sh android
       - name: Flutter kur
         run: |
           git clone --depth 1 -b "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"

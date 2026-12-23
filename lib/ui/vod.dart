@@ -4,13 +4,26 @@ import '../core/models.dart';
 import '../core/xtream.dart';
 import 'common.dart';
 import 'live.dart' show CategoryList, CategoryBar, kAll, kFav;
+import 'launch.dart';
 import 'player.dart';
+import '../core/library.dart';
 
 enum Sort { list, newest, name, rating }
 const _sortName = {Sort.list: 'Liste sırası', Sort.newest: 'Yeni eklenen', Sort.name: 'A–Z', Sort.rating: 'Puan'};
 
 void openMovie(BuildContext c, Movie m) => Navigator.push(c, MaterialPageRoute(builder: (_) => MovieScreen(m)));
 void openSeries(BuildContext c, Series s) => Navigator.push(c, MaterialPageRoute(builder: (_) => SeriesScreen(s)));
+
+/// Oynat dugmesinin altindaki kucuk islemler: indir, yansit, harici.
+class _Extras extends StatelessWidget {
+  final VodItem item; const _Extras(this.item);
+  @override
+  Widget build(BuildContext context) { final app = AppScope.read(context), h = item.history!;
+    Widget b(IconData i, String t, VoidCallback f, {Color? c}) => Expanded(child: Tap(color: kCard, onTap: f, child: Padding(padding: const EdgeInsets.symmetric(vertical: 11), child: Column(children: [Icon(i, size: 23, color: c), const SizedBox(height: 5), Text(t, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600))]))));
+    return SizedBox(width: 360, child: Row(children: [ListenableBuilder(listenable: Listenable.merge([app.library, app.downloads]), builder: (context, _) { final j = app.downloads.forKey(h.key), ok = app.library.forKey(h.key) != null; return b(ok ? Icons.download_done_rounded : j != null ? Icons.downloading_rounded : Icons.download_rounded, ok ? 'İndirildi' : j == null ? 'İndir' : j.state == JobState.failed ? 'İndirilemedi' : j.state == JobState.paused ? 'Duraklatıldı' : '%${(j.progress * 100).floor()}', () => download(context, url: item.url, key: h.key, title: item.title, sub: item.sub, image: item.image, itemId: h.id, seriesId: h.seriesId, cat: item.cat, ext: extOf(item.url)), c: ok ? kAccent : null); }),
+      const SizedBox(width: 8), b(Icons.cast_rounded, 'Yansıt', () => castThis(context, items: [item])), const SizedBox(width: 8), b(Icons.open_in_new_rounded, 'Harici', () => openExternal(context, v: item))])); }
+}
+String extOf(String url) => VodItem(title: '', url: url).ext;
 
 /// Film ve dizi ortak izgara ekrani.
 class VodScreen extends StatefulWidget { final Kind kind; const VodScreen(this.kind, {super.key}); @override State<VodScreen> createState() => _VodState(); }
@@ -53,13 +66,13 @@ class MovieScreen extends StatefulWidget { final Movie m; const MovieScreen(this
 class _MovieState extends State<MovieScreen> {
   MovieInfo info = const MovieInfo(); bool _i = false;
   @override void didChangeDependencies() { super.didChangeDependencies(); if (_i) return; _i = true; AppScope.read(context).source!.movieInfo(widget.m).then((v) { if (mounted) setState(() => info = v); }).catchError((_) {}); }
-  Future<void> _play({bool restart = false}) async { final app = AppScope.read(context), m = widget.m; if (restart) app.forget(m.key);
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => PlayerScreen.vod([VodItem(title: m.name, url: app.source!.movieUrl(m), history: HistoryItem(key: m.key, id: m.id, name: m.name, image: m.poster))]))); if (mounted) setState(() {}); }
+  VodItem get _item { final app = AppScope.read(context), m = widget.m; return VodItem(title: m.name, url: app.source!.movieUrl(m), image: m.poster, cat: 'movie:${m.categoryId}', saved: app.library.forKey(m.key), history: HistoryItem(key: m.key, id: m.id, name: m.name, image: m.poster)); }
+  Future<void> _play({bool restart = false}) async { if (restart) AppScope.read(context).forget(widget.m.key); await playVod(context, [_item]); if (mounted) setState(() {}); }
   @override
   Widget build(BuildContext context) { final app = AppScope.of(context), m = widget.m, h = app.historyOf(m.key), go = h != null && !h.finished && h.pos > 15, r = m.rating > 0 ? m.rating : info.rating;
     return Scaffold(appBar: AppBar(actions: [IconButton(tooltip: 'Favori', onPressed: () => app.toggleFav(m.key), icon: Icon(app.isFav(m.key) ? Icons.favorite : Icons.favorite_border, color: app.isFav(m.key) ? kAccent : null)), const SizedBox(width: 8)]),
       body: SingleChildScrollView(padding: const EdgeInsets.fromLTRB(18, 6, 18, 28), child: _header(context, name: m.name, poster: m.poster, facts: [if (r > 0) '★ ${r.toStringAsFixed(1)}', if (info.released.isNotEmpty) info.released, if (info.duration.isNotEmpty) info.duration, if (info.genre.isNotEmpty) info.genre], plot: info.plot,
-        rows: [('Yönetmen', info.director), ('Oyuncular', info.cast)], actions: [FilledButton.icon(autofocus: true, onPressed: _play, icon: const Icon(Icons.play_arrow_rounded), label: Text(go ? 'Devam et · ${dur(Duration(seconds: h.pos))}' : 'Oynat')), if (go) OutlinedButton.icon(onPressed: () => _play(restart: true), icon: const Icon(Icons.replay), label: const Text('Baştan başlat'))]))); }
+        rows: [('Yönetmen', info.director), ('Oyuncular', info.cast)], actions: [FilledButton.icon(autofocus: true, onPressed: _play, icon: const Icon(Icons.play_arrow_rounded), label: Text(go ? 'Devam et · ${dur(Duration(seconds: h.pos))}' : 'Oynat')), if (go) OutlinedButton.icon(onPressed: () => _play(restart: true), icon: const Icon(Icons.replay), label: const Text('Baştan başlat')), _Extras(_item)]))); }
 }
 
 class SeriesScreen extends StatefulWidget { final Series s; const SeriesScreen(this.s, {super.key}); @override State<SeriesScreen> createState() => _SeriesState(); }
@@ -68,9 +81,12 @@ class _SeriesState extends State<SeriesScreen> {
   @override void didChangeDependencies() { super.didChangeDependencies(); if (!_i) { _i = true; _load(); } }
   Future<void> _load() async { setState(() => err = null); try { final v = await AppScope.read(context).source!.seriesInfo(widget.s); if (!mounted) return; final h = _last(); setState(() { info = v; season = v.all.where((e) => e.key == h?.key).firstOrNull?.season ?? (v.seasons.keys.toList()..sort()).firstOrNull; }); } catch (e) { if (mounted) setState(() => err = Net.explain(e).message); } }
   HistoryItem? _last() => AppScope.read(context).history.where((h) => h.seriesId == widget.s.id).firstOrNull;
-  Future<void> _play(Episode e) async { final app = AppScope.read(context), l = info!.all, s = widget.s;
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => PlayerScreen.vod([for (final x in l) VodItem(title: s.name, sub: '${x.season}. Sezon ${x.number}. Bölüm · ${x.title}', url: app.source!.episodeUrl(x),
-        history: HistoryItem(key: x.key, id: x.id, name: s.name, image: s.poster, seriesId: s.id, sub: 'S${x.season} B${x.number}'))], index: l.indexOf(e)))); if (mounted) setState(() {}); }
+  VodItem _item(Episode x) { final app = AppScope.read(context), s = widget.s; return VodItem(title: s.name, sub: '${x.season}. Sezon ${x.number}. Bölüm · ${x.title}', url: app.source!.episodeUrl(x), image: s.poster, cat: 'series:${s.categoryId}', saved: app.library.forKey(x.key),
+        history: HistoryItem(key: x.key, id: x.id, name: s.name, image: s.poster, seriesId: s.id, sub: 'S${x.season} B${x.number}')); }
+  Future<void> _play(Episode e) async { final l = info!.all; await playVod(context, [for (final x in l) _item(x)], l.indexOf(e)); if (mounted) setState(() {}); }
+  Future<void> _dl(Episode e, {bool quiet = false}) { final v = _item(e), h = v.history!; if (quiet) return AppScope.read(context).downloads.add(url: v.url, headers: AppScope.read(context).headers(), title: v.title, sub: h.sub, image: v.image, key: h.key, itemId: h.id, seriesId: h.seriesId, cat: v.cat, ext: extOf(v.url)); return download(context, url: v.url, key: h.key, title: v.title, sub: h.sub, image: v.image, itemId: h.id, seriesId: h.seriesId, cat: v.cat, ext: extOf(v.url)); }
+  Future<void> _season() async { final l = info!.seasons[season] ?? const <Episode>[]; final ok = await showDialog<bool>(context: context, builder: (d) => AlertDialog(title: Text('$season. sezon indirilsin mi?'), content: Text('${l.length} bölüm sırayla indirilecek. Wi-Fi\'de olman önerilir.'), actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('Vazgeç')), FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('İndir'))])); if (ok != true) return; for (final e in l) { if (!mounted) return; await _dl(e, quiet: true); } if (mounted) say(context, '${l.length} bölüm sıraya alındı.'); }
+  void _menu(Episode e) => showModalBottomSheet<void>(context: context, backgroundColor: kCard, builder: (d) { Widget t(IconData i, String n, VoidCallback f, [bool a = false]) => ListTile(autofocus: a, leading: Icon(i), title: Text(n), onTap: () { Navigator.pop(d); f(); }); return SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [t(Icons.play_arrow_rounded, 'Oynat', () => _play(e), true), t(Icons.download_rounded, 'İndir', () => _dl(e)), t(Icons.cast_rounded, 'Televizyona yansıt', () { final l = info!.all; castThis(context, items: [for (final x in l) _item(x)], index: l.indexOf(e)); }), t(Icons.open_in_new_rounded, 'Harici oynatıcıda aç', () => openExternal(context, v: _item(e)))])); });
   @override
   Widget build(BuildContext context) { final app = AppScope.of(context), s = info?.series ?? widget.s, h = _last(), all = info?.all ?? const <Episode>[], ks = (info?.seasons.keys.toList() ?? [])..sort();
     var next = all.where((e) => e.key == h?.key).firstOrNull; if (next != null && h!.finished) { final i = all.indexOf(next); next = i + 1 < all.length ? all[i + 1] : null; }
@@ -82,9 +98,9 @@ class _SeriesState extends State<SeriesScreen> {
         if (err != null) SliverToBoxAdapter(child: EmptyNote(Icons.cloud_off, 'Bölümler alınamadı', text: err, action: FilledButton(onPressed: _load, child: const Text('Tekrar dene'))))
         else if (info == null) const SliverToBoxAdapter(child: Padding(padding: EdgeInsets.all(40), child: Center(child: CircularProgressIndicator())))
         else if (ks.isEmpty) const SliverToBoxAdapter(child: EmptyNote(Icons.video_library_outlined, 'Bu dizide henüz bölüm yok'))
-        else ...[SliverToBoxAdapter(child: SizedBox(height: 48, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 14), children: [for (final k in ks) Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(label: Text('$k. Sezon'), selected: k == season, showCheckmark: false, onSelected: (_) => setState(() => season = k)))]))),
+        else ...[SliverToBoxAdapter(child: SizedBox(height: 48, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 14), children: [for (final k in ks) Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(label: Text('$k. Sezon'), selected: k == season, showCheckmark: false, onSelected: (_) => setState(() => season = k))), ActionChip(avatar: const Icon(Icons.download_rounded, size: 18), label: const Text('Sezonu indir'), onPressed: _season)]))),
           SliverPadding(padding: const EdgeInsets.fromLTRB(8, 4, 8, 28), sliver: SliverList.builder(itemCount: info!.seasons[season]?.length ?? 0, itemBuilder: (_, i) { final e = info!.seasons[season]![i], x = app.historyOf(e.key);
-            return Tap(selected: e.key == h?.key, onTap: () => _play(e), child: Padding(padding: const EdgeInsets.all(10), child: Row(children: [ClipRRect(borderRadius: BorderRadius.circular(8), child: SizedBox(width: 116, height: 66, child: Stack(fit: StackFit.expand, children: [NetImage(e.image, '${e.number}', cacheWidth: 116), if (x != null) Align(alignment: Alignment.bottomCenter, child: LinearProgressIndicator(value: x.progress, minHeight: 4, backgroundColor: Colors.black54))]))), const SizedBox(width: 14),
-              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('${e.number}. ${e.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)), if (e.seconds > 0) Text('${e.seconds ~/ 60} dk', style: const TextStyle(color: kMuted, fontSize: 12.5)), if (e.plot.isNotEmpty) Text(e.plot, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: kMuted, fontSize: 12.5))])), const Icon(Icons.play_arrow_rounded, color: kMuted)]))); }))],
+            return Tap(selected: e.key == h?.key, onTap: () => _play(e), onLong: () => _menu(e), child: Padding(padding: const EdgeInsets.all(10), child: Row(children: [ClipRRect(borderRadius: BorderRadius.circular(8), child: SizedBox(width: 116, height: 66, child: Stack(fit: StackFit.expand, children: [NetImage(e.image, '${e.number}', cacheWidth: 116), if (x != null) Align(alignment: Alignment.bottomCenter, child: LinearProgressIndicator(value: x.progress, minHeight: 4, backgroundColor: Colors.black54))]))), const SizedBox(width: 14),
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('${e.number}. ${e.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)), if (e.seconds > 0) Text('${e.seconds ~/ 60} dk', style: const TextStyle(color: kMuted, fontSize: 12.5)), if (e.plot.isNotEmpty) Text(e.plot, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: kMuted, fontSize: 12.5))])), ListenableBuilder(listenable: Listenable.merge([app.library, app.downloads]), builder: (context, _) { final j = app.downloads.forKey(e.key), ok = app.library.forKey(e.key) != null; return IconButton(tooltip: ok ? 'İndirildi' : 'İndir', onPressed: () => _dl(e), icon: ok ? const Icon(Icons.download_done_rounded, color: kAccent) : j == null ? const Icon(Icons.download_rounded, color: kMuted) : j.state == JobState.failed ? const Icon(Icons.error_outline, color: kAccent) : SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5, value: j.state == JobState.waiting ? null : j.progress))); })]))); }))],
       ])); }
 }
