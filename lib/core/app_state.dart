@@ -67,7 +67,9 @@ class AppState extends ChangeNotifier {
 
   // ayarlar
   bool hls = false, hwdec = true, autoNext = true, autoPip = true, external = false;
-  int bufferSecs = 10, epgShift = 0;
+  int bufferSecs = 20, epgShift = 0;
+  /// Goruntu yolu (health.dart): kullanicinin secimi ve otomatigin bu cihazda buldugu (viewSettled: hepsi denendi, en iyisi secildi).
+  int view = 0, autoView = 1; final viewLoss = <int, double>{}; bool canView = Platform.isAndroid, viewSettled = false; int get viewNow => view == 0 ? autoView : view;
   String userAgent = defaultUserAgent;
 
   // hizmetler (profilden bagimsiz)
@@ -96,7 +98,7 @@ class AppState extends ChangeNotifier {
     _p = await SharedPreferences.getInstance();
     _root = await getApplicationSupportDirectory();
     hls = _p.getBool('hls') ?? false; hwdec = _p.getBool('hwdec') ?? true; autoNext = _p.getBool('autoNext') ?? true;
-    bufferSecs = _p.getInt('buffer') ?? 10; epgShift = _p.getInt('epgShift') ?? 0; autoPip = _p.getBool('autoPip') ?? true; external = _p.getBool('external') ?? false; userAgent = _p.getString('ua') ?? defaultUserAgent;
+    bufferSecs = _p.getInt('buffer') ?? 20; view = _p.getInt('view') ?? (canView && !hwdec ? 3 : 0); autoView = _p.getInt('autoView') ?? 1; viewSettled = _p.getBool('viewSettled') ?? false; epgShift = _p.getInt('epgShift') ?? 0; autoPip = _p.getBool('autoPip') ?? true; external = _p.getBool('external') ?? false; userAgent = _p.getString('ua') ?? defaultUserAgent;
     try {
       final s = await secrets.read('profiles');
       if (s != null) profiles = [for (final j in jsonDecode(s) as List) Profile.fromJson((j as Map).cast<String, dynamic>())];
@@ -235,7 +237,9 @@ class AppState extends ChangeNotifier {
   }
 
   // ---- ayarlar
-  Future<void> set({bool? hls, bool? hwdec, bool? autoNext, int? buffer, int? epgShift, String? ua, bool? autoPip, bool? external}) async {
+  Future<void> set({int? view, int? autoView, bool? hls, bool? hwdec, bool? autoNext, int? buffer, int? epgShift, String? ua, bool? autoPip, bool? external}) async {
+    if (view != null) { this.view = view; viewLoss.clear(); viewSettled = false; await _p.setInt('view', view); await _p.setBool('viewSettled', false); }
+    if (autoView != null) { this.autoView = autoView; await _p.setInt('autoView', autoView); if (viewLoss.length >= 3) { viewSettled = true; await _p.setBool('viewSettled', true); } }
     if (autoPip != null) { this.autoPip = autoPip; await _p.setBool('autoPip', autoPip); }
     if (external != null) { this.external = external; await _p.setBool('external', external); }
     if (hls != null) { this.hls = hls; await _p.setBool('hls', hls); }

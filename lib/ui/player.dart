@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -6,6 +7,8 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../core/app_state.dart';
 import '../core/cast.dart';
+import '../core/health.dart';
+import '../core/meter.dart';
 import '../core/models.dart';
 import '../core/native.dart';
 import '../core/session.dart';
@@ -15,6 +18,7 @@ import 'launch.dart';
 export '../core/session.dart' show VodItem;
 
 /// Ayarlari uygulanmis oynatici. Canli yayinda kopan TS baglantisini mpv kendisi de yeniler.
+const _firstWait = 2;
 Player makePlayer(AppState app, {required bool live, bool small = false}) {
   final p = Player(configuration: PlayerConfiguration(title: 'AZD IPTV', bufferSize: (small ? 8 : live ? 32 : 64) * 1024 * 1024, logLevel: MPVLogLevel.error));
   final n = p.platform;
@@ -22,6 +26,9 @@ Player makePlayer(AppState app, {required bool live, bool small = false}) {
     unawaited(() async {
       try {
         await n.setProperty('network-timeout', '15');
+        await n.setProperty('cache-on-disk', 'no'); // yayini telefonun diskine yazmak yavas depolamada takilma yapar
+        // Biraz biriktirmeden baslama; bosalirsa da hemen degil, biriktirince surdur (_sample bunu gerekirse uzatir).
+        await n.setProperty('cache-pause-initial', 'yes'); await n.setProperty('cache-pause-wait', '$_firstWait');
         await n.setProperty('cache-secs', '${live ? app.bufferSecs : 60}');
         await n.setProperty('demuxer-readahead-secs', '${live ? app.bufferSecs : 60}');
         if (live) await n.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=4');
@@ -30,7 +37,12 @@ Player makePlayer(AppState app, {required bool live, bool small = false}) {
   }
   return p;
 }
-VideoController makeController(AppState app, Player p) => VideoController(p, configuration: VideoControllerConfiguration(enableHardwareAcceleration: app.hwdec));
+VideoController makeController(AppState app, Player p, {int? view}) {
+  final v = view ?? app.viewNow, n = p.platform, hw = Platform.isAndroid ? viewDecoder(v) : null;
+  // Kareler bellege gelen yollarda cozucuyu ayri is parcaciginda calistir: agir bir kare motoru (ve ekrani) bekletmesin.
+  if (hw != null && n is NativePlayer) unawaited(() async { try { await n.setProperty('vd-queue-enable', 'yes'); await n.setProperty('vd-queue-max-samples', '8'); await n.setProperty('vd-queue-max-secs', '1'); } catch (_) {} }());
+  return VideoController(p, configuration: VideoControllerConfiguration(hwdec: hw, enableHardwareAcceleration: Platform.isAndroid || app.hwdec));
+}
 class VpnBlocked implements Exception {}
 /// Adresi acar. VPN aciksa internet adresleri tunelden gecer; tunelden gecemeyecek turler (rtmp, rtsp, udp) acilmaz.
 Future<void> openMedia(AppState app, Player p, String url, {Map<String, String> headers = const {}, Duration? start}) async {
@@ -42,8 +54,9 @@ Future<void> openMedia(AppState app, Player p, String url, {Map<String, String> 
 
 /// Durdurur ve sunucu baglantisi gercekten kapanana kadar bekler (tek baglantili abonelikte yenisi reddedilmesin).
 Future<void> letGo(Player p) async {
-  await p.stop(); final n = p.platform; if (n is! NativePlayer) return;
-  for (var i = 0; i < 40; i++) { try { if (await n.getProperty('idle-active') == 'yes') break; } catch (_) { break; } await Future.delayed(const Duration(milliseconds: 50)); }
+  await p.stop(); if (p.platform is! NativePlayer) return;
+  final end = DateTime.now().add(const Duration(seconds: 4));
+  while (DateTime.now().isBefore(end)) { try { if ((await Meter.read(p, const ['idle-active']))['idle-active'] == 'yes') break; } catch (_) { break; } await Future.delayed(const Duration(milliseconds: 50)); }
   await Future.delayed(const Duration(milliseconds: 300));
 }
 
@@ -62,8 +75,10 @@ bool _fatal(String e) => e.startsWith('Failed to open') || e.startsWith('Failed 
 
 class PlayerScreenState extends State<PlayerScreen> {
   late final AppState app = AppScope.read(context);
-  late final Player p = makePlayer(app, live: live);
-  late final VideoController vc = makeController(app, p);
+  late Player p = makePlayer(app, live: live);
+  late VideoController vc = makeController(app, p);
+  late int view = app.viewNow; final health = Health(); final _clock = Stopwatch()..start();
+  Stall verdict = Stall.none; bool info = false, _sampling = false, _slowSaid = false; int _wait = _firstWait, _from = -1; List<String> infoLines = const []; DateTime _realMove = DateTime.now();
   late int ix = widget.index;
   final _subs = <StreamSubscription>[];
   final _root = FocusNode();
@@ -95,20 +110,24 @@ class PlayerScreenState extends State<PlayerScreen> {
     WakelockPlus.enable().catchError((_) {});
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
-    _subs.addAll([
-      p.stream.error.listen((e) { if (!started && _fatal(e)) _problem(); }),
-      p.stream.completed.listen((d) { if (d) _ended(); }),
-      p.stream.width.listen((w) { if ((w ?? 0) > 0) _ok(); }),
-      p.stream.audioParams.listen((a) { if ((a.sampleRate ?? 0) > 0 && p.state.position > Duration.zero) _ok(); }), // radyo kanallari
-    ]);
+    _listen();
     _life = AppLifecycleListener(onHide: _hidden, onShow: _shown);
-    _subs.add(p.stream.playing.listen((_) => _pipState()));
     Native.pip.add(_onPip); Native.onPipToggle = () => p.playOrPause();
     app.recorder.addListener(_rec);
     if (app.oneLine && (live || item.saved == null)) { _held = true; app.downloads.hold(); }
     _watch = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
     _play();
     _poke();
+  }
+  void _listen() {
+    for (final s in _subs) { s.cancel(); } _subs.clear();
+    _subs.addAll([
+      p.stream.error.listen((e) { if (!started && _fatal(e)) _problem(); }),
+      p.stream.completed.listen((d) { if (d) _ended(); }),
+      p.stream.width.listen((w) { if ((w ?? 0) > 0) _ok(); }),
+      p.stream.audioParams.listen((a) { if ((a.sampleRate ?? 0) > 0 && p.state.position > Duration.zero) _ok(); }), // radyo kanallari
+      p.stream.playing.listen((_) => _pipState()),
+    ]);
   }
 
   // Arka planda: canli yayin kapanir (aboneligin baglantisini mesgul etmesin), film duraklar ve yeri kaydedilir.
@@ -124,7 +143,7 @@ class PlayerScreenState extends State<PlayerScreen> {
     if (!keepTries) { tries = 0; _alt = false; }
     setState(() { started = false; failed = false; note = tries == 0 ? 'Açılıyor…' : 'Yeniden bağlanıyor… ($tries)'; });
     if (app.apple.on) { await app.apple.stop(); if (g != _gen || !mounted) return; }
-    _lastMove = DateTime.now(); _lastPos = Duration.zero;
+    _lastMove = _realMove = DateTime.now(); _lastPos = Duration.zero; health.restart();
     String url; Duration? start; Map<String, String> h;
     if (live) {
       if (_busyElsewhere) { _refuse('${app.recorder.item?.title} kaydediliyor. Aboneliğin aynı anda tek bağlantıya izin veriyor; başka kanal açmak kaydı bozar.'); return; }
@@ -135,8 +154,8 @@ class PlayerScreenState extends State<PlayerScreen> {
       if (tries == 0) { app.remember(HistoryItem(key: ch.key, id: ch.id, name: ch.name, image: ch.logo, at: DateTime.now().millisecondsSinceEpoch), notify: false); _loadEpg(); }
     } else {
       url = item.saved == null ? item.url : app.library.file(item.saved!).path; h = item.saved == null ? app.headers() : const {}; final old = item.history == null ? null : app.historyOf(item.history!.key);
-      final at = tries > 0 && _saved > 0 ? _saved : (old != null && !old.finished ? old.pos : 0);
-      if (at > 15) start = Duration(seconds: at - 3);
+      final at = _from >= 0 ? _from : tries > 0 && _saved > 0 ? _saved : (old != null && !old.finished ? old.pos : 0);
+      if (at > 15) start = Duration(seconds: at - (_from >= 0 ? 0 : 3)); _from = -1;
     }
     try { await openMedia(app, p, url, headers: h, start: start); }
     on VpnBlocked { if (g == _gen && mounted) _refuse('Bu yayının bağlantı türü VPN üzerinden açılamıyor. İzlemek için VPN\'i kapatman gerekir.'); }
@@ -168,11 +187,41 @@ class PlayerScreenState extends State<PlayerScreen> {
   void _tick() {
     if (!mounted || _bg) return;
     final pos = p.state.position, now = DateTime.now();
-    if (pos != _lastPos) { _lastPos = pos; _lastMove = now; if (!started && pos > const Duration(milliseconds: 300) ) _ok(); }
+    unawaited(_sample());
+    if (pos != _lastPos) { _lastPos = pos; _lastMove = _realMove = now; if (!started && pos > const Duration(milliseconds: 300) ) _ok(); }
     else if (p.state.playing && !failed && !(_retryT?.isActive ?? false) && now.difference(_lastMove) > Duration(seconds: started ? 12 : 18)) { _lastMove = now; _problem(); }
     if (!live && started && now.second % 10 == 0) _save();
     if (sleepAt != null && now.isAfter(sleepAt!)) { sleepAt = null; Navigator.maybePop(context); return; }
     if (ui) setState(() {});
+  }
+
+  /// Oynaticinin kendi olcumlerini okur: arabellek, atlanan kare, cozucu. Takilmanin nedenine gore onlem alir.
+  Future<void> _sample() async {
+    final n = p.platform; if (n is! NativePlayer || !started || _sampling || _pip || !p.state.playing) return;
+    _sampling = true; final g = _gen;
+    try {
+      final m = await Meter.read(p, const ['paused-for-cache', 'cache-speed', 'demuxer-cache-duration', 'container-fps', 'frame-drop-count', 'decoder-frame-drop-count', 'hwdec-current', 'video-format', 'video-bitrate', 'video-params/hw-pixelformat']); if (m.isEmpty) return;
+      String s(String k) => m[k] ?? ''; double d(String k) => double.tryParse(s(k)) ?? 0;
+      final starving = s('paused-for-cache') == 'yes', speed = d('cache-speed'), cache = d('demuxer-cache-duration'), fps = d('container-fps'), drops = d('frame-drop-count').round() + d('decoder-frame-drop-count').round(), dec = s('hwdec-current'), codec = s('video-format');
+      if (g != _gen || !mounted) return;
+      final before = health.stalls; verdict = health.add(sec: _clock.elapsed.inSeconds, starving: starving, drops: drops, fps: fps);
+      // Yavas da olsa veri geliyorsa baglantiyi sifirlama: birikmis veri bosa gider, takilma uzar.
+      if (starving && speed > 16000 && DateTime.now().difference(_realMove).inSeconds < 45) _lastMove = DateTime.now();
+      if (health.stalls > before) { _wait = (_wait * 2).clamp(_firstWait, live ? app.bufferSecs.clamp(4, 10) : 15); await n.setProperty('cache-pause-wait', '$_wait'); if (health.stalls >= 3 && !_slowSaid && mounted) { _slowSaid = true; _say('Yayın sunucudan yavaş geliyor'); } }
+      if (info) {
+        final w = p.state.width ?? 0, h = p.state.height ?? 0, br = d('video-bitrate'), pix = s('video-params/hw-pixelformat'); String f(double x, [int k = 1]) => x.toStringAsFixed(k).replaceAll('.', ',');
+        if (mounted) setState(() => infoLines = ['${codec.toUpperCase()} $w×$h · ${f(fps, 0)} kare/sn${br > 0 ? ' · ${f(br / 1e6)} Mbit/sn' : ''}', 'Çözücü: ${dec.isEmpty || dec == 'no' ? 'yazılım' : dec}${pix.isEmpty ? '' : ' $pix'}${app.canView ? ' · yol: ${viewNames[view]}' : ''}', 'Arabellek: ${f(cache)} sn · geliş ${f(speed * 8 / 1e6)} Mbit/sn', 'Atlanan kare: %${(health.loss * 100).round()} (toplam ${health.dropped}) · bekleme: ${health.stalls} kez',
+          switch (verdict) { Stall.none => 'Sonuç: akıcı', Stall.net => 'Sonuç: veri geç geliyor (internet ya da sunucu)', Stall.render => 'Sonuç: cihaz görüntüyü yetiştiremiyor' }]);
+      }
+      if (!app.canView || _bg) return;
+      if (app.view == 0 && verdict == Stall.render && !app.viewSettled) { app.viewLoss[view] = health.loss; final v = nextView(app.viewLoss); if (v != view) { await app.set(autoView: v); await _setView(v); if (mounted) _say('Görüntü yolu: ${viewNames[v]}'); } else { await app.set(autoView: v); } }
+    } catch (_) { /* oynatici kapanmis olabilir */ } finally { _sampling = false; }
+  }
+  /// Goruntu yolunu degistirir: oynatici yeni ayarla yeniden kurulur, kaldigi yerden surer.
+  Future<void> _setView(int v) async {
+    final old = p, at = _posNow, vol = p.state.volume, rate = p.state.rate; _gen++; _retryT?.cancel(); _save(); setState(() => note = 'Görüntü yolu değişiyor…'); await letGo(old); if (!mounted) return;
+    setState(() { view = v; p = makePlayer(app, live: live); vc = makeController(app, p, view: v); }); _listen(); WidgetsBinding.instance.addPostFrameCallback((_) => Meter.dispose(old));
+    await p.setVolume(vol); if (rate != 1) await p.setRate(rate); if (!live) _from = at; if (mounted && !_bg) await _play();
   }
 
   void _save({bool done = false}) {
@@ -238,7 +287,7 @@ class PlayerScreenState extends State<PlayerScreen> {
 
   void _poke() { _hide?.cancel(); if (!ui) setState(() => ui = true); _hide = Timer(const Duration(seconds: 5), () { if (mounted && p.state.playing && !failed) setState(() => ui = false); }); }
   void _say(String t) { _toastT?.cancel(); setState(() => toast = t); _toastT = Timer(const Duration(milliseconds: 1100), () { if (mounted) setState(() => toast = null); }); }
-  void _seek(int s) { if (live) return; final d = p.state.duration; var t = p.state.position + Duration(seconds: s); if (t < Duration.zero) t = Duration.zero; if (d > Duration.zero && t > d) t = d; p.seek(t); _say('${s > 0 ? '+' : ''}$s sn'); _poke(); }
+  void _seek(int s) { if (live) return; final d = p.state.duration; var t = p.state.position + Duration(seconds: s); if (t < Duration.zero) t = Duration.zero; if (d > Duration.zero && t > d) t = d; health.restart(); p.seek(t); _say('${s > 0 ? '+' : ''}$s sn'); _poke(); }
   void _toggle() { p.playOrPause(); _poke(); }
   void _volume(double v) { final n = v.clamp(0.0, 100.0); p.setVolume(n); _say('Ses %${n.round()}'); }
 
@@ -250,7 +299,7 @@ class PlayerScreenState extends State<PlayerScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => a.touch());
     for (final t in [_hide, _watch, _sleep, _retryT, _numT, _toastT]) { t?.cancel(); }
     for (final s in _subs) { s.cancel(); }
-    p.dispose(); _root.dispose();
+    p.stop(); Meter.dispose(p); _root.dispose();
     WakelockPlus.disable().catchError((_) {});
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(const []);
@@ -309,9 +358,11 @@ class PlayerScreenState extends State<PlayerScreen> {
     ]);
   }
   void _more() => _sheet('Seçenekler', [
+        ('📊  Yayın bilgisi (takılma nedeni)', info, () => setState(() { info = !info; infoLines = const ['Ölçülüyor…']; })),
         ('📤  Harici oynatıcıda aç', false, _external),
         if (!live && item.saved == null && item.history != null) ('⬇️  İndir', false, _download),
         for (final (n, f) in [('Sığdır', BoxFit.contain), ('Doldur (kırp)', BoxFit.cover), ('Ger', BoxFit.fill)]) ('🖥️  Görüntü: $n', fit == f, () => setState(() => fit = f)),
+        if (app.canView) for (final e in viewNames.entries) ('🎛️  Görüntü yolu: ${e.value}${e.key == 0 && app.view == 0 ? ' (${viewNames[view]})' : ''}', app.view == e.key, () async { await app.set(view: e.key); await _setView(app.viewNow); }),
         if (!live) for (final r in [0.75, 1.0, 1.25, 1.5, 2.0]) ('⏩  Hız: ${r}x', p.state.rate == r, () => p.setRate(r)),
         for (final m in [15, 30, 60, 120]) ('🌙  $m dakika sonra kapat', false, () { setState(() => sleepAt = DateTime.now().add(Duration(minutes: m))); _say('$m dk sonra kapanacak'); }),
         if (sleepAt != null) ('🌙  Uyku zamanlayıcısını iptal et', false, () => setState(() => sleepAt = null)),
@@ -320,15 +371,16 @@ class PlayerScreenState extends State<PlayerScreen> {
   @override
   Widget build(BuildContext context) {
     final z = MediaQuery.sizeOf(context);
-    if (_pip) return Scaffold(backgroundColor: Colors.black, body: Video(controller: vc, controls: NoVideoControls, pauseUponEnteringBackgroundMode: false, fit: BoxFit.contain, fill: Colors.black, wakelock: false));
+    if (_pip) return Scaffold(backgroundColor: Colors.black, body: Video(key: ObjectKey(vc), controller: vc, controls: NoVideoControls, pauseUponEnteringBackgroundMode: false, fit: BoxFit.contain, fill: Colors.black, wakelock: false));
     return PopScope(canPop: !lock, child: Scaffold(backgroundColor: Colors.black, body: Focus(focusNode: _root, autofocus: true, onKeyEvent: _key, child: GestureDetector(behavior: HitTestBehavior.opaque,
         onTap: () { if (ui) { _hide?.cancel(); setState(() => ui = false); } else { _poke(); } },
         onDoubleTapDown: lock ? null : (d) => live ? _toggle() : _seek(d.localPosition.dx < z.width / 2 ? -10 : 10), onDoubleTap: lock ? null : () {},
         onVerticalDragUpdate: lock ? null : (d) { if (d.localPosition.dx > z.width / 2) _volume(p.state.volume - d.delta.dy * 100 / z.height * 1.4); },
         onHorizontalDragEnd: lock || !live ? null : (d) { final v = d.primaryVelocity ?? 0; if (v.abs() > 500) go(v < 0 ? 1 : -1); },
         child: Stack(fit: StackFit.expand, children: [
-          Video(controller: vc, controls: NoVideoControls, pauseUponEnteringBackgroundMode: false, fit: fit, fill: Colors.black, wakelock: false),
+          Video(key: ObjectKey(vc), controller: vc, controls: NoVideoControls, pauseUponEnteringBackgroundMode: false, fit: fit, fill: Colors.black, wakelock: false),
           if (note == null) StreamBuilder<bool>(stream: p.stream.buffering, builder: (_, s) => s.data == true ? const Center(child: SizedBox(width: 44, height: 44, child: CircularProgressIndicator(strokeWidth: 3))) : const SizedBox()),
+          if (info) Positioned(left: 14, top: 64, child: IgnorePointer(child: Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: Colors.black.withValues(alpha: .72), borderRadius: BorderRadius.circular(10)), child: Text(infoLines.join('\n'), style: const TextStyle(fontSize: 13, height: 1.45))))),
           if (toast != null) Align(alignment: const Alignment(0, -.55), child: _pill(toast!)),
           if (num_.isNotEmpty) Positioned(right: 30, top: 24, child: Text(num_, style: const TextStyle(fontSize: 44, fontWeight: FontWeight.w800, color: kAccent))),
           if (lock) (ui ? Align(alignment: Alignment.centerLeft, child: Padding(padding: const EdgeInsets.all(26), child: IconButton.filled(iconSize: 28, onPressed: () { setState(() => lock = false); _poke(); }, icon: const Icon(Icons.lock)))) : const SizedBox())
@@ -390,7 +442,7 @@ class PlayerScreenState extends State<PlayerScreen> {
     final d = p.state.duration.inMilliseconds.toDouble(), pos = p.state.position.inMilliseconds.toDouble().clamp(0.0, d <= 0 ? 0.0 : d), v = _drag ?? pos;
     return Row(children: [SizedBox(width: 66, child: Text(dur(Duration(milliseconds: v.round())), textAlign: TextAlign.center, style: const TextStyle(fontSize: 13))),
       Expanded(child: ExcludeFocus(child: Slider(value: v, max: d <= 0 ? 1 : d, secondaryTrackValue: d <= 0 ? null : p.state.buffer.inMilliseconds.toDouble().clamp(0.0, d), onChangeStart: (_) => _hide?.cancel(), onChanged: d <= 0 ? null : (x) => setState(() => _drag = x),
-          onChangeEnd: (x) { p.seek(Duration(milliseconds: x.round())); setState(() => _drag = null); _poke(); }))),
+          onChangeEnd: (x) { health.restart(); p.seek(Duration(milliseconds: x.round())); setState(() => _drag = null); _poke(); }))),
       SizedBox(width: 66, child: Text(dur(p.state.duration), textAlign: TextAlign.center, style: const TextStyle(fontSize: 13)))]);
   }
 }

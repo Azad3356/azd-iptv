@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/app_state.dart';
 import '../core/cast.dart';
+import '../core/health.dart' show viewNames;
 import '../core/models.dart';
 import '../core/native.dart';
 import '../core/session.dart' show isIOS;
@@ -106,7 +107,8 @@ class SettingsTab extends StatelessWidget {
       if (Native.pipOk) SwitchListTile(title: const Text('Çıkınca küçük pencere'), subtitle: const Text('İzlerken ana ekrana dönünce yayın köşede sürer', style: TextStyle(color: kMuted)), value: app.autoPip, onChanged: (v) => app.set(autoPip: v)),
       choice('Canlı yayın biçimi', 'Kanal açılmazsa diğer biçim kendiliğinden denenir', app.hls, const {false: 'MPEG-TS', true: 'HLS (m3u8)'}, (v) => app.set(hls: v)),
       choice('Tampon', 'Yavaş bağlantıda artır; kanal açılışı biraz gecikir', app.bufferSecs, const {3: '3 sn', 10: '10 sn', 20: '20 sn', 40: '40 sn'}, (v) => app.set(buffer: v)),
-      SwitchListTile(title: const Text('Donanım hızlandırma'), subtitle: const Text('Görüntü bozuksa kapat', style: TextStyle(color: kMuted)), value: app.hwdec, onChanged: (v) => app.set(hwdec: v)),
+      if (app.canView) choice('Görüntü yolu', 'Görüntü takılıyor ya da bozuksa başka bir yol dene', app.view, viewNames, (v) => app.set(view: v))
+      else SwitchListTile(title: const Text('Donanım hızlandırma'), subtitle: const Text('Görüntü bozuksa kapat', style: TextStyle(color: kMuted)), value: app.hwdec, onChanged: (v) => app.set(hwdec: v)),
       SwitchListTile(title: const Text('Sonraki bölüme geç'), subtitle: const Text('Bölüm bitince sıradaki kendiliğinden başlar', style: TextStyle(color: kMuted)), value: app.autoNext, onChanged: (v) => app.set(autoNext: v)),
       choice('Yayın akışı saat farkı', 'Program saatleri kayıksa düzelt', app.epgShift, {for (var i = -12; i <= 12; i++) i: '${i > 0 ? '+' : ''}$i sa'}, (v) => app.set(epgShift: v)),
       ListTile(title: const Text('User-Agent'), subtitle: Text(app.userAgent, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: kMuted)), onTap: () async { final c = TextEditingController(text: app.userAgent);
@@ -116,7 +118,7 @@ class SettingsTab extends StatelessWidget {
       else ...[ListTile(leading: Icon(app.unlocked ? Icons.lock_open : Icons.lock), title: Text(app.unlocked ? 'Şimdi kilitle' : 'Kilidi aç'), subtitle: Text('${app.locked.length} kategori kilitli', style: const TextStyle(color: kMuted)), onTap: () => app.unlocked ? app.relock() : askPin(context)),
         ListTile(leading: const Icon(Icons.lock_reset), title: const Text('PIN\'i kaldır'), onTap: () async { if (!app.unlocked && !await askPin(context)) return; await app.setPin(''); })],
       head('Gizlilik'), ListTile(leading: const Icon(Icons.delete_sweep_outlined), title: const Text('İzleme geçmişini temizle'), onTap: () { app.clearHistory(); m.showSnackBar(const SnackBar(content: Text('İzleme geçmişi temizlendi.'))); }),
-      const Padding(padding: EdgeInsets.fromLTRB(16, 20, 16, 0), child: Text('AZD IPTV 1.1.1 · Yalnızca oynatıcıdır, içinde kanal ya da liste yoktur.\nVideo motoru: libmpv (LGPL). VPN: wireguard-go (MIT).', style: TextStyle(color: kMuted, fontSize: 12.5, height: 1.5))),
+      const Padding(padding: EdgeInsets.fromLTRB(16, 20, 16, 0), child: Text('AZD IPTV 1.1.2 · Yalnızca oynatıcıdır, içinde kanal ya da liste yoktur.\nVideo motoru: libmpv (LGPL). VPN: wireguard-go (MIT).', style: TextStyle(color: kMuted, fontSize: 12.5, height: 1.5))),
     ]); }
   Future<String?> _newPin(BuildContext context) { final c = TextEditingController(); return showDialog<String>(context: context, builder: (d) => StatefulBuilder(builder: (d, set) => AlertDialog(title: const Text('Yeni PIN'), content: TextField(controller: c, autofocus: true, keyboardType: TextInputType.number, maxLength: 4, inputFormatters: [FilteringTextInputFormatter.digitsOnly], decoration: const InputDecoration(labelText: '4 hane'), onChanged: (_) => set(() {})),
         actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('Vazgeç')), FilledButton(onPressed: c.text.length == 4 ? () => Navigator.pop(d, c.text) : null, child: const Text('Kaydet'))]))); }

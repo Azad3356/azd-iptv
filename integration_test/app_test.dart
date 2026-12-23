@@ -176,6 +176,15 @@ void main() {
     await tap(t, find.byTooltip('Seçenekler')); await tap(t, find.text('Sil')); await tap(t, find.widgetWithText(FilledButton, 'Sil')); await see(t, find.text('Henüz bir şey yok')); expect(a.library.file(s).existsSync(), isFalse); await back(t);
   }, timeout: const Timeout(Duration(minutes: 3)));
 
+  scenario('goruntu: yayin bilgisi nedeni gosterir, yol degisince kaldigi yerden tek baglantiyla surer', (t) async {
+    final a = await ready(t, user: 'tek'); a.canView = true; await a.set(view: 0); await nav(t, 'Canlı TV'); await tap(t, find.text('TRT 1 HD')); await playing(t, 'canli');
+    await ctl(t, 'Seçenekler'); await tap(t, find.textContaining('Yayın bilgisi')); await see(t, find.textContaining('Sonuç: ')); expect(find.textContaining('H264 640×360'), findsOneWidget); expect(find.textContaining('Arabellek:'), findsOneWidget); await t.pump(const Duration(seconds: 6)); await shot(t, '40-bilgi');
+    final old = pl(t).p; await ctl(t, 'Seçenekler'); await tap(t, find.text('🎛️  Görüntü yolu: Yazılım')); await wait(t, () => !identical(pl(t).p, old), 'yeni oynatici'); await playing(t, 'yol degisti'); expect(a.view, 3); expect(pl(t).view, 3); expect(most(await log(t)), 1, reason: 'yol degisirken de tek baglanti'); await back(t);
+    await nav(t, 'Filmler'); await tap(t, find.text('Şampiyon')); await tap(t, find.text('Oynat')); await playing(t, 'film'); await pl(t).p.seek(const Duration(seconds: 40)); await wait(t, () => pl(t).p.state.position > const Duration(seconds: 41), 'sarma');
+    final film = pl(t).p; await ctl(t, 'Seçenekler'); await tap(t, find.text('🎛️  Görüntü yolu: Uyumlu')); await wait(t, () => !identical(pl(t).p, film), 'yeni oynatici'); await wait(t, () => pl(t).started && pl(t).p.state.position > const Duration(seconds: 39), 'film kaldigi yerden'); expect(pl(t).p.state.position, lessThan(const Duration(seconds: 60)));
+    await a.set(view: 0);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
   scenario('yansit: cihaza baglan, kanal, film, burada devam et', (t) async {
     final tv = await FakeCast.start(); final a = await ready(t); await nav(t, 'Canlı TV'); await tap(t, find.text('TRT 1 HD')); await playing(t, 'canli'); await ctl(t, 'Televizyona yansıt'); await see(t, find.text('IP adresiyle bağlan')); await t.pump(const Duration(seconds: 1)); await shot(t, '25-cihaz-sec');
     await tap(t, find.text('IP adresiyle bağlan')); await t.enterText(find.byType(TextField).last, '127.0.0.1:${tv.port}'); await tap(t, find.widgetWithText(FilledButton, 'Bağlan')); await see(t, find.byType(CastScreen)); await wait(t, () => a.cast.playing, 'televizyonda oynuyor', secs: 30); await shot(t, '26-yansitma');
