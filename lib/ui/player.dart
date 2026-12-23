@@ -363,9 +363,12 @@ class PlayerScreenState extends State<PlayerScreen> {
           const Spacer(),
           if (!failed) StreamBuilder<bool>(stream: p.stream.playing, initialData: p.state.playing, builder: (_, s) => Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             if (count > 1) _btn(Icons.skip_previous_rounded, live ? 'Önceki kanal' : 'Önceki bölüm', () => go(-1), size: 38),
+            // Acilirken ortada bekleme kutusu durur (_noteBox): dugmeler altinda kalmasin.
+            if (note != null) const SizedBox(width: 236, height: 80) else ...[
             if (!live) _btn(Icons.replay_10_rounded, '10 sn geri', () => _seek(-10), size: 38),
             Padding(padding: const EdgeInsets.symmetric(horizontal: 14), child: _btn(s.data == true ? Icons.pause_circle_filled_rounded : Icons.play_circle_fill_rounded, 'Oynat / duraklat', _toggle, size: 64)),
             if (!live) _btn(Icons.forward_10_rounded, '10 sn ileri', () => _seek(10), size: 38),
+            ],
             if (count > 1) _btn(Icons.skip_next_rounded, live ? 'Sonraki kanal' : 'Sonraki bölüm', () => go(1), size: 38),
           ])),
           const Spacer(),
