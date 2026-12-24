@@ -85,7 +85,7 @@ void main() {
   });
 
   test('kapali kanal kayit birakmaz ve neden soyler', () async {
-    final lib = Library()..dir = tmp, rec = Recorder(lib, relay), h = relay.hub('x', 'X', [Src('${p.url}/yok.ts')]); await rec.start(h, key: 'x', title: 'X'); expect(await until(() => !rec.on, 45), true); expect(rec.error, isNotNull); expect(lib.items, isEmpty); expect(tmp.listSync().where((e) => !e.path.endsWith('kitaplik.json')), isEmpty);
+    final lib = Library()..dir = tmp, rec = Recorder(lib, relay), h = relay.hub('x', 'X', [Src('${p.url}/yok.ts')]); await rec.start(h, key: 'x', title: 'X'); expect(await until(() => !rec.on, 45), true); expect(rec.error, isNotNull); expect(await until(() => lib.items.isEmpty && tmp.listSync().every((e) => e.path.endsWith('kitaplik.json')), 15), true, reason: 'bos kayit silinmeli: ${tmp.listSync()}'); // silme, durmanin hemen ardindan biter
   }, timeout: const Timeout(Duration(seconds: 60)));
 
   test('aktarici: anahtarsiz istek reddedilir, Range ve HLS adresleri dogru', () async {

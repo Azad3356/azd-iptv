@@ -35,7 +35,6 @@ jobs:
       - name: Uygulama ici VPN kitapligi
         run: vpn/build.sh ios
       - run: flutter pub get
-      - run: flutter test
       - name: Imzasiz iOS derlemesi
         run: flutter build ios --release --no-codesign
       - name: IPA paketle
@@ -49,6 +48,9 @@ jobs:
           cd out && zip -qry AZD-IPTV-imzasiz.ipa Payload && ls -la
       - uses: actions/upload-artifact@v6
         with: { name: AZD-IPTV-iOS, path: out/AZD-IPTV-imzasiz.ipa }
+      # Bos Mac ender bulunuyor: once IPA'yi yukle, testler sonra kossun. Test kalirsa calisma yine kirmizi biter.
+      - run: flutter test
+        if: ${{ !cancelled() }}
   # Uygulamayi iPhone benzeticisinde gercekten calistirir: yayin, kayit, Apple oynaticisi (AirPlay yolu), VPN.
   benzetici:
     if: inputs.hedef == 'benzetici' || inputs.hedef == 'hepsi'
